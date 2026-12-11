@@ -2,7 +2,7 @@
 
 **Deterministic post-quantum cryptographic policy enforcement and adversarial testing for AI agent ecosystems.**
 
-[![Rust](https://img.shields.io/badge/rust-1.87%2B-orange?logo=rust)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.100%2B-orange?logo=rust)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Status: research preview](https://img.shields.io/badge/status-research%20preview-yellow)]()
 [![Release](https://img.shields.io/github/v/release/nirbhontop/q-sentinel)](https://github.com/nirbhontop/q-sentinel/releases)
@@ -38,7 +38,7 @@ cargo test --workspace
 
 Binaries land in `target/release/`.
 
-Prerequisites: Rust 1.87+, Python 3.11+ (generator, optional), Docker (isolation, optional).
+Prerequisites: Rust 1.100+, Python 3.11+ (generator, optional), Docker (isolation, optional).
 
 ---
 
