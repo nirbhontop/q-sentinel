@@ -629,7 +629,6 @@ dependencies = [
  "qs-core",
  "serde",
  "serde_json",
- "tempfile",
  "toml",
 ]
 
@@ -658,10 +657,10 @@ dependencies = [
 name = "qs-mcp"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "qs-core",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]

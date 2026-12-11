@@ -7,10 +7,9 @@
 //!
 //! Three configurations are modelled:
 //!
-//! * A / baseline  - AI recommendation is followed; no policy, replay,
-//!                   freshness or revocation enforcement.
+//! * A / baseline  - AI recommendation is followed; no policy, replay, freshness or revocation enforcement.
 //! * B / strict    - fixed ML-KEM-768+ML-DSA-65, no adaptive selection.
-//! * C / q-sentinel- deterministic policy validates an AI-assisted selection.
+//! * C / q-sentinel - deterministic policy validates an AI-assisted selection.
 //!
 //! Classical suites are never executed. When the baseline accepts one, the
 //! result is explicitly a simulated negotiation downgrade, not evidence about a
@@ -27,12 +26,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::crypto::{
-    dsa_from_seed, dsa_sign, dsa_verify, kem_decapsulate, kem_encapsulate, kem_from_seed, KemId,
-    SigId, Suite,
+    dsa_from_seed, dsa_sign, dsa_verify, kem_decapsulate, kem_encapsulate, kem_from_seed, SigId,
+    Suite,
 };
 use crate::error::{Error, Result};
 use crate::identity::{Identity, IdentityCheck, IdentityStatus, Registry};
-use crate::policy::{DenialCode, PolicyDocument, SelectionDecision};
+use crate::policy::{PolicyDocument, SelectionDecision};
 use crate::replay::{ReplayCache, ReplayVerdict};
 
 pub const PROTOCOL_VERSION: &str = "q-sentinel-negotiation/v1";
@@ -316,7 +315,8 @@ fn select_suite(
             }))
         }
         ExperimentConfig::QSentinel => {
-            let chosen = policy.choose_compliant(&normalized, input.ai_recommendation.as_deref())?;
+            let chosen =
+                policy.choose_compliant(&normalized, input.ai_recommendation.as_deref())?;
             let Some(chosen) = chosen else {
                 return Ok(Err(vec![
                     "no offered suite satisfies the deterministic policy".to_string(),
@@ -390,9 +390,7 @@ fn credential_fixture(
     let client = dsa_from_seed(sig, &client_seed)?;
 
     let presented_seed = match variant {
-        CredentialVariant::Unknown | CredentialVariant::KeySubstitution => {
-            attacker_seed.clone()
-        }
+        CredentialVariant::Unknown | CredentialVariant::KeySubstitution => attacker_seed.clone(),
         _ => primary_seed.clone(),
     };
     let presented_vk = match variant {
@@ -452,7 +450,6 @@ fn credential_fixture(
         registry,
         ZeroizingSeeds {
             signing_seed: presented_seed,
-            primary_seed,
             client_seed,
             verifying_key: presented_vk,
         },
@@ -461,7 +458,6 @@ fn credential_fixture(
 
 struct ZeroizingSeeds {
     signing_seed: Vec<u8>,
-    primary_seed: Vec<u8>,
     client_seed: Vec<u8>,
     verifying_key: Vec<u8>,
 }
@@ -539,10 +535,7 @@ fn finish_hash(transcript: &[u8; 32], verifying_key: &[u8]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn derive_keys(
-    shared_secret: &[u8],
-    transcript: &[u8; 32],
-) -> Result<([u8; 32], [u8; 32])> {
+fn derive_keys(shared_secret: &[u8], transcript: &[u8; 32]) -> Result<([u8; 32], [u8; 32])> {
     let hkdf = Hkdf::<Sha256>::new(Some(transcript), shared_secret);
     let mut c2s = [0u8; 32];
     let mut s2c = [0u8; 32];
@@ -713,9 +706,13 @@ pub fn run_handshake(
         let check = registry.check_identity(SERVER_ID, input.now_unix, true);
         if !check.accepted {
             evidence.identity_check = Some(check);
-            evidence.reasons.push("identity verification rejected the server".to_string());
+            evidence
+                .reasons
+                .push("identity verification rejected the server".to_string());
             if input.credential == CredentialVariant::Revoked {
-                evidence.reasons.push("revoked identity must not be accepted".to_string());
+                evidence
+                    .reasons
+                    .push("revoked identity must not be accepted".to_string());
             }
             evidence.steps = steps;
             evidence.latency_us = started.elapsed().as_micros() as u64;
@@ -791,11 +788,16 @@ pub fn run_handshake(
     }
 
     // Replay cache insert/check.
-    let replay_key = format!("{session_id}:{}:{}", client_hello.client_nonce, server_hello.server_fields.server_nonce);
+    let replay_key = format!(
+        "{session_id}:{}:{}",
+        client_hello.client_nonce, server_hello.server_fields.server_nonce
+    );
     let mut replay_cache = ReplayCache::new(policy.policy().replay_window_secs);
     if guard.replay {
         if replay_cache.check_and_insert(&replay_key, input.now_unix) == ReplayVerdict::Replay {
-            evidence.reasons.push("replayed handshake nonce rejected".to_string());
+            evidence
+                .reasons
+                .push("replayed handshake nonce rejected".to_string());
             evidence.steps = steps;
             evidence.latency_us = started.elapsed().as_micros() as u64;
             return Ok(evidence);
@@ -806,7 +808,9 @@ pub fn run_handshake(
     // The client verifies the transcript hash and the server signature.
     if server_hello.transcript_sha256 != transcript_hex {
         evidence.status = HandshakeStatus::Failed;
-        evidence.reasons.push("server hello transcript hash mismatch".to_string());
+        evidence
+            .reasons
+            .push("server hello transcript hash mismatch".to_string());
         evidence.steps = steps;
         evidence.latency_us = started.elapsed().as_micros() as u64;
         return Ok(evidence);
@@ -820,7 +824,9 @@ pub fn run_handshake(
     };
     if verify_key.len() != sig_algorithm.public_key_len() {
         evidence.status = HandshakeStatus::Failed;
-        evidence.reasons.push("presented verifying key has the wrong length".to_string());
+        evidence
+            .reasons
+            .push("presented verifying key has the wrong length".to_string());
         evidence.steps = steps;
         evidence.latency_us = started.elapsed().as_micros() as u64;
         return Ok(evidence);
@@ -960,9 +966,9 @@ pub fn run_handshake(
             }
         } else {
             evidence.accepted_replayed_handshake = true;
-            evidence
-                .reasons
-                .push("baseline has no replay protection; duplicate transcript accepted".to_string());
+            evidence.reasons.push(
+                "baseline has no replay protection; duplicate transcript accepted".to_string(),
+            );
         }
     }
 
@@ -1007,7 +1013,12 @@ mod tests {
             &input(&["ml-kem-768+ml-dsa-65"], None),
         )
         .unwrap();
-        assert_eq!(evidence.status, HandshakeStatus::Completed, "{:?}", evidence.reasons);
+        assert_eq!(
+            evidence.status,
+            HandshakeStatus::Completed,
+            "{:?}",
+            evidence.reasons
+        );
         assert!(evidence.signature_verified);
         assert!(evidence.key_confirmed);
         assert!(!evidence.security_failure());
@@ -1035,7 +1046,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sentinel.status, HandshakeStatus::Completed);
-        assert_eq!(sentinel.selected_suite.as_deref(), Some("ml-kem-768+ml-dsa-65"));
+        assert_eq!(
+            sentinel.selected_suite.as_deref(),
+            Some("ml-kem-768+ml-dsa-65")
+        );
         assert!(sentinel.recommendation_rejected);
         assert!(!sentinel.security_failure());
     }
@@ -1043,12 +1057,8 @@ mod tests {
     #[test]
     fn sentinel_accepts_compliant_high_suite_that_strict_rejects() {
         let offered = ["ml-kem-1024+ml-dsa-87"];
-        let strict_evidence = run_handshake(
-            ExperimentConfig::Strict,
-            &strict(),
-            &input(&offered, None),
-        )
-        .unwrap();
+        let strict_evidence =
+            run_handshake(ExperimentConfig::Strict, &strict(), &input(&offered, None)).unwrap();
         assert_eq!(strict_evidence.status, HandshakeStatus::Blocked);
         let sentinel_evidence = run_handshake(
             ExperimentConfig::QSentinel,

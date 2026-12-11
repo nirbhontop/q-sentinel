@@ -1,0 +1,15 @@
+services:
+  benchmark:
+    build: .
+    image: q-sentinel:dev
+    command: ["benchmark", "--format", "both"]
+    volumes:
+      - ./artifacts:/work/q-sentinel-artifacts
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

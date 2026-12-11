@@ -11,7 +11,6 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.87"
 license = "MIT"
-authors = ["Q-SENTINEL Contributors"]
 description = "Deterministic post-quantum cryptographic policy enforcement and adversarial testing for AI agent ecosystems"
 
 [workspace.dependencies]

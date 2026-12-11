@@ -5,13 +5,19 @@
 //! whether a negotiated security configuration is acceptable and whether
 //! evidence is trustworthy.
 
+pub mod benchmark;
 pub mod crypto;
 pub mod error;
 pub mod handshake;
 pub mod identity;
 pub mod policy;
 pub mod replay;
+pub mod report;
 
+pub use benchmark::{
+    corpus, run_benchmark, run_benchmark_filtered, BenchmarkReport, OverallVerdict,
+    ScenarioCategory,
+};
 pub use error::{Error, Result};
 pub use handshake::{ExperimentConfig, HandshakeEvidence, HandshakeInput, HandshakeStatus};
 

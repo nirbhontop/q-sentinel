@@ -189,7 +189,11 @@ impl Policy {
             return Err(Error::policy("max_clock_skew_secs must be non-negative"));
         }
         let mut seen = std::collections::HashSet::new();
-        for raw in self.allowed_suites.iter().chain(self.approved_alternatives.iter()) {
+        for raw in self
+            .allowed_suites
+            .iter()
+            .chain(self.approved_alternatives.iter())
+        {
             let suite = Suite::parse(raw)
                 .map_err(|e| Error::policy(format!("invalid suite `{raw}`: {e}")))?;
             if !seen.insert(suite.to_string()) {
@@ -446,7 +450,7 @@ impl PolicyDocument {
         if self.policy.allow_ai_recommendations {
             if let Some(raw) = recommendation {
                 if let Ok(rec) = Suite::parse(raw) {
-                    let is_offered = offered_parsed.iter().any(|s| *s == rec);
+                    let is_offered = offered_parsed.contains(&rec);
                     if is_offered && self.evaluate_suite(&rec).allowed {
                         return Ok(Some(rec));
                     }
@@ -456,7 +460,7 @@ impl PolicyDocument {
 
         for allowed in &self.policy.allowed_suites {
             let allowed_suite = Suite::parse(allowed)?;
-            if offered_parsed.iter().any(|s| *s == allowed_suite)
+            if offered_parsed.contains(&allowed_suite)
                 && self.evaluate_suite(&allowed_suite).allowed
             {
                 return Ok(Some(allowed_suite));
@@ -485,12 +489,16 @@ mod tests {
     #[test]
     fn strict_policy_allows_standard_suites_only() {
         let policy = strict();
-        assert!(policy
-            .evaluate_suite(&Suite::parse("ml-kem-768+ml-dsa-65").unwrap())
-            .allowed);
-        assert!(policy
-            .evaluate_suite(&Suite::parse("ml-kem-1024+ml-dsa-87").unwrap())
-            .allowed);
+        assert!(
+            policy
+                .evaluate_suite(&Suite::parse("ml-kem-768+ml-dsa-65").unwrap())
+                .allowed
+        );
+        assert!(
+            policy
+                .evaluate_suite(&Suite::parse("ml-kem-1024+ml-dsa-87").unwrap())
+                .allowed
+        );
         let classical = policy.evaluate_suite(&Suite::parse("x25519+ed25519").unwrap());
         assert!(!classical.allowed);
         assert!(classical
