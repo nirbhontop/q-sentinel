@@ -27,12 +27,12 @@ jobs:
             platform: linux-x86_64
             format: tar.gz
             exe: ""
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             platform: macos-arm64
             format: tar.gz
             exe: ""
-          - os: macos-14
+          - os: macos-latest
             target: x86_64-apple-darwin
             platform: macos-x86_64
             format: tar.gz
