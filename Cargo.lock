@@ -620,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "qs-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "qs-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "hex",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "qs-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "qs-core",
  "serde",

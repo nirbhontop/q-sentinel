@@ -21,11 +21,42 @@ It combines real post-quantum cryptography (ML-KEM, ML-DSA), a deterministic pol
 
 ### Prebuilt binaries
 
-Download the latest release archive for your platform:
+Download the latest release:
 
 **https://github.com/nirbhontop/q-sentinel/releases/latest**
 
-Windows archive contains `q-sentinel.exe`, `q-sentinel-mcp.exe`, `SKILL.md` and the policy configs.
+| Platform | Archive |
+|---|---|
+| Windows x86_64 | `q-sentinel-<version>-windows-x86_64.zip` |
+| Linux x86_64 | `q-sentinel-<version>-linux-x86_64.tar.gz` |
+| macOS Apple silicon | `q-sentinel-<version>-macos-arm64.tar.gz` |
+| macOS Intel | `q-sentinel-<version>-macos-x86_64.tar.gz` |
+
+Every archive contains `q-sentinel`, `q-sentinel-mcp`, `SKILL.md`, `README.md`, `LICENSE`, `configs/` and `docs/`. Verify with `checksums.txt` from the same release:
+
+```bash
+sha256sum -c checksums.txt          # Linux
+shasum -a 256 -c checksums.txt      # macOS
+```
+
+Unpack and run on Linux or macOS:
+
+```bash
+tar -xzf q-sentinel-<version>-<platform>.tar.gz
+cd q-sentinel-<version>-<platform>
+chmod +x q-sentinel q-sentinel-mcp
+./q-sentinel --version
+```
+
+On Windows:
+
+```powershell
+Expand-Archive q-sentinel-<version>-windows-x86_64.zip -DestinationPath q-sentinel
+cd q-sentinel\q-sentinel-<version>-windows-x86_64
+.\q-sentinel.exe --version
+```
+
+The Linux archives target glibc 2.35+ (Ubuntu 22.04 baseline). macOS archives are unsigned; if Gatekeeper blocks the first launch, run `xattr -d com.apple.quarantine q-sentinel q-sentinel-mcp` once.
 
 ### Build from source
 

@@ -18,7 +18,20 @@ model opinion.
 
 ## Install
 
-Download the release archive, or build from source:
+Download the release archive for the host platform from
+https://github.com/nirbhontop/q-sentinel/releases/latest:
+
+| Platform | Archive |
+|---|---|
+| Windows x86_64 | `q-sentinel-<version>-windows-x86_64.zip` |
+| Linux x86_64 | `q-sentinel-<version>-linux-x86_64.tar.gz` |
+| macOS Apple silicon | `q-sentinel-<version>-macos-arm64.tar.gz` |
+| macOS Intel | `q-sentinel-<version>-macos-x86_64.tar.gz` |
+
+Each archive ships both binaries, `SKILL.md`, `README.md`, `LICENSE`,
+`configs/` and `docs/`. Verify against `checksums.txt`.
+
+Or build from source:
 
 ```bash
 git clone https://github.com/nirbhontop/q-sentinel.git
@@ -26,7 +39,8 @@ cd q-sentinel
 cargo build --release
 ```
 
-Binaries: `target/release/q-sentinel` and `target/release/q-sentinel-mcp`.
+Binaries: `target/release/q-sentinel` and `target/release/q-sentinel-mcp`
+(`.exe` on Windows).
 
 ## CLI
 
