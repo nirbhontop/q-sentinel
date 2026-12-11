@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/qs-core",
+    "crates/qs-cli",
+    "crates/qs-mcp",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+authors = ["Q-SENTINEL Contributors"]
+description = "Deterministic post-quantum cryptographic policy enforcement and adversarial testing for AI agent ecosystems"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+toml = "0.8"
+thiserror = "2.0"
+sha2 = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+hex = "0.4"
+zeroize = { version = "1.8", features = ["derive"] }
+rand = "0.9"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+anyhow = "1.0"
+tempfile = "3.14"
+hybrid-array = { version = "0.4", features = ["extra-sizes"] }
+ml-kem = { version = "0.3.7", features = ["getrandom", "zeroize"] }
+ml-dsa = { version = "0.1.3", features = ["zeroize"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[profile.dev]
+opt-level = 1

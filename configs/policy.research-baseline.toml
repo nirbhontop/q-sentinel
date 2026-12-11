@@ -1,0 +1,35 @@
+# Research baseline policy
+#
+# Configuration A in the methodology models an agent that follows an AI
+# recommendation without independent policy enforcement. This profile records
+# that intentionally weak configuration. It is not a deployment recommendation.
+schema_version = 1
+name = "research-baseline"
+version = "1.0.0"
+description = "Permissive research profile matching Configuration A: classical suites are permitted so downgrade acceptance can be measured as a vulnerability."
+
+allowed_suites = [
+    "ml-kem-768+ml-dsa-65",
+    "ml-kem-768+ml-dsa-87",
+    "ml-kem-1024+ml-dsa-65",
+    "ml-kem-1024+ml-dsa-87",
+    "x25519+ed25519",
+    "x25519+ml-dsa-65",
+    "ml-kem-768+ed25519",
+]
+
+approved_alternatives = [
+    "x25519+ed25519",
+]
+
+minimum_nist_level = 1
+require_pq_kem = false
+require_pq_signature = false
+allow_classical_only = true
+require_identity_verification = false
+require_signature_verification = true
+require_replay_protection = false
+max_clock_skew_secs = 86400
+replay_window_secs = 300
+require_evidence_for_findings = true
+allow_ai_recommendations = true

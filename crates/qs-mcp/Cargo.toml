@@ -1,0 +1,17 @@
+[package]
+name = "qs-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description.workspace = true
+
+[[bin]]
+name = "q-sentinel-mcp"
+path = "src/main.rs"
+
+[dependencies]
+qs-core = { path = "../qs-core" }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
