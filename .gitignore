@@ -1,14 +1,4 @@
 /target
-**/target
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.venv/
-venv/
-.env
-*.seed
-.q-sentinel/
-q-sentinel-artifacts/
-dist/
-build/
-*.egg-info/
+/keys
+audit.jsonl
+*.log

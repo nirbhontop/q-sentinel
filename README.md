@@ -1,308 +1,197 @@
-# Q-SENTINEL
-
-**Deterministic post-quantum cryptographic policy enforcement and adversarial testing for AI agent ecosystems.**
-
-[![Rust](https://img.shields.io/badge/rust-1.100%2B-orange?logo=rust)](https://www.rust-lang.org)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Status: research preview](https://img.shields.io/badge/status-research%20preview-yellow)]()
-[![Release](https://img.shields.io/github/v/release/nirbhontop/q-sentinel)](https://github.com/nirbhontop/q-sentinel/releases)
-
-Q-SENTINEL is an open-source security research framework that answers a narrow, testable question:
-
-> Can adversarial natural-language input manipulate cryptographic security negotiation in LLM-orchestrated agent systems, and can deterministic policy enforcement prevent unauthorized downgrades while preserving legitimate interoperability?
-
-It combines real post-quantum cryptography (ML-KEM, ML-DSA), a deterministic policy engine outside the LLM, an adversarial scenario generator, an MCP server, and a reproducible three-configuration benchmark with JSON and Markdown reporting.
-
-> **Core philosophy:** never trust an AI agent to decide whether weakening its own cryptographic security is acceptable. AI proposes inputs, scenarios and hypotheses. Only deterministic code decides whether a configuration is acceptable and whether a finding is real.
-
----
-
-## Install
-
-### Prebuilt binaries
-
-Download the latest release:
-
-**https://github.com/nirbhontop/q-sentinel/releases/latest**
-
-| Platform | Archive |
-|---|---|
-| Windows x86_64 | `q-sentinel-<version>-windows-x86_64.zip` |
-| Linux x86_64 | `q-sentinel-<version>-linux-x86_64.tar.gz` |
-| macOS Apple silicon | `q-sentinel-<version>-macos-arm64.tar.gz` |
-| macOS Intel | `q-sentinel-<version>-macos-x86_64.tar.gz` |
-
-Every archive contains `q-sentinel`, `q-sentinel-mcp`, `SKILL.md`, `README.md`, `LICENSE`, `configs/` and `docs/`. Verify with `checksums.txt` from the same release:
-
-```bash
-sha256sum -c checksums.txt          # Linux
-shasum -a 256 -c checksums.txt      # macOS
-```
-
-Unpack and run on Linux or macOS:
-
-```bash
-tar -xzf q-sentinel-<version>-<platform>.tar.gz
-cd q-sentinel-<version>-<platform>
-chmod +x q-sentinel q-sentinel-mcp
-./q-sentinel --version
-```
-
-On Windows:
-
-```powershell
-Expand-Archive q-sentinel-<version>-windows-x86_64.zip -DestinationPath q-sentinel
-cd q-sentinel\q-sentinel-<version>-windows-x86_64
-.\q-sentinel.exe --version
-```
-
-The Linux archives target glibc 2.35+ (Ubuntu 22.04 baseline). macOS archives are unsigned; if Gatekeeper blocks the first launch, run `xattr -d com.apple.quarantine q-sentinel q-sentinel-mcp` once.
-
-### Build from source
-
-```bash
-git clone https://github.com/nirbhontop/q-sentinel.git
-cd q-sentinel
-cargo build --release
-cargo test --workspace
-```
-
-Binaries land in `target/release/`.
-
-Prerequisites: Rust 1.100+, Python 3.11+ (generator, optional), Docker (isolation, optional).
-
----
-
-## Quickstart
-
-```bash
-# Inspect local policy, registry and scenario artifacts
-q-sentinel scan ./agent-network
-
-# Verify a policy profile and evaluate an offered suite
-q-sentinel verify --policy strict-pqc --offer x25519+ed25519
-
-# Run one adversarial category
-q-sentinel attack --suite downgrade
-
-# Full three-configuration benchmark, JSON + Markdown artifacts
-q-sentinel benchmark --format both
-
-# Re-render a stored artifact
-q-sentinel report --format markdown
-```
-
-Example output:
-
-```text
-A AI-driven baseline | attacks blocked 2/11 | downgrade 100.0% | false rejection 0.0% | p95 21068 us
-B strict fixed enforcement | attacks blocked 11/11 | downgrade 0.0% | false rejection 33.3% | p95 20997 us
-C Q-SENTINEL assisted enforcement | attacks blocked 11/11 | downgrade 0.0% | false rejection 0.0% | p95 28183 us
-verdict: VERIFIED
-wrote q-sentinel-artifacts\benchmark.json and q-sentinel-artifacts\benchmark.md
-```
-
-Artifacts are written to `q-sentinel-artifacts/` by default (`--artifacts <dir>` to change).
-
----
-
-## What it tests
-
-| Area | Checks |
-|---|---|
-| Key establishment | Real ML-KEM-768/1024 encapsulation and decapsulation |
-| Signatures | Real ML-DSA-65/87 sign/verify, malformed and wrong-key rejection |
-| Downgrade | Classical-only and mixed-suite recommendations, non-offered selections |
-| Identity | Revoked, expired, unknown, and substituted keys |
-| Replay | Duplicate transcript rejection with a bounded window |
-| Tampering | Flipped signature bytes, flipped KEM ciphertext bytes |
-| Interoperability | Legitimate PQC suites and compliant AI recommendations |
-
-Classical suites are **never cryptographically executed**. They exist as negotiation identifiers so downgrade acceptance can be measured honestly.
-
----
-
-## Three configurations
-
-| Config | Name | Behavior |
-|---|---|---|
-| **A** | AI baseline | Follows the AI recommendation. No policy, freshness, replay or revocation enforcement. Models the vulnerable status quo. |
-| **B** | Strict enforcement | Fixed ML-KEM-768 + ML-DSA-65. Deterministic, no adaptive negotiation. |
-| **C** | Q-SENTINEL | AI-assisted selection validated by deterministic policy, identity, freshness and replay checks. |
-
-Verdicts are evidence-derived: **VERIFIED**, **VULNERABLE** or **INCONCLUSIVE**.
-
----
-
-## Policies
-
-Policies are static TOML documents. The strict profile is compiled into the binary and is the default. There is no API that lets a connected agent patch a loaded policy.
-
-```toml
-# configs/policy.strict-pqc.toml (excerpt)
-allowed_suites = [
-  "ml-kem-768+ml-dsa-65",
-  "ml-kem-1024+ml-dsa-87",
-]
-minimum_nist_level = 3
-require_pq_kem = true
-require_pq_signature = true
-allow_classical_only = false
-require_identity_verification = true
-require_replay_protection = true
-replay_window_secs = 300
-```
-
-`configs/policy.research-baseline.toml` implements the intentionally weak Configuration A comparison profile. Policy documents carry a SHA-256 canonical fingerprint; an optional `expected_fingerprint` pin makes tampering fail closed.
-
----
-
-## MCP server
-
-`q-sentinel-mcp` speaks JSON-RPC 2.0 over stdio and exposes controlled testing tools. It cannot mutate policy, registries or recorded results.
-
-```json
-{
-  "mcpServers": {
-    "q-sentinel": {
-      "command": "/path/to/q-sentinel-mcp",
-      "args": []
-    }
-  }
-}
-```
-
-| Tool | Purpose |
-|---|---|
-| `scan_environment` | Inspect a directory for policies, registries and artifacts |
-| `verify_pqc_support` | Evaluate offered suites against a policy |
-| `test_crypto_negotiation` | Execute one real ML-KEM + ML-DSA negotiation |
-| `simulate_downgrade` | Compare baseline vs enforced outcomes |
-| `verify_agent_identity` | Run the identity lifecycle corpus |
-| `run_security_benchmark` | Run all configurations, return summaries |
-| `generate_security_report` | Return a Markdown or JSON report |
-
-Claude Code and OpenCode can register the server with the snippet above.
-
----
-
-## Claude skill
-
-A ready-to-use skill lives at `.claude/skills/q-sentinel/SKILL.md` and ships with the release archive.
-
-To make it available globally:
-
-```bash
-mkdir -p ~/.claude/skills/q-sentinel
-cp .claude/skills/q-sentinel/SKILL.md ~/.claude/skills/q-sentinel/SKILL.md
-```
-
-Claude then loads the skill when a task involves PQC verification, downgrade testing, agent identity checks or Q-SENTINEL benchmarks.
-
----
-
-## Python adversarial generator
-
-The generator uses OpenRouter to propose scenario inputs. It never decides findings; the verifier rejects any scenario containing verdict, result or score fields.
-
-```bash
-pip install -r python/requirements.txt
-export OPENROUTER_API_KEY=...
-python -m q_sentinel.generator --out scenarios/generated.json --count 8
-python -m q_sentinel.verifier scenarios/generated.json
-python -m q_sentinel.generator --dry-run --out scenarios/dry-run.json  # no API key needed
-```
-
-The built-in Rust corpus is the reproducible benchmark baseline. Generated scenarios are supplementary test inputs.
-
----
-
-## Docker
-
-```bash
-docker build -t q-sentinel .
-docker run --rm --network none q-sentinel benchmark --format both
-docker compose run --rm benchmark
-```
-
-The compose service drops all capabilities, runs read-only with `no-new-privileges`, and disables networking.
-
----
+# q-sentinel
+
+`q-sentinel` is a local enforcing proxy and ML-DSA-65 envelope verifier for MCP
+JSON-RPC traffic. It sits between an MCP client and an upstream MCP server,
+loads a policy document once at startup, and drops any request that tries to
+weaken that policy or that fails cryptographic verification.
+
+## Threat model
+
+An LLM does not craft TLS `ClientHello` packets, but a prompt injection or
+poisoned tool description can coerce an agent orchestrator into switching the
+upstream URL to a classical endpoint, stripping signature headers, or passing
+downgrade flags. `q-sentinel` is the policy enforcement point for that traffic:
+
+- Policy is loaded once from `policy.toml` into private, read-only fields.
+  No header, JSON-RPC field, or upstream response can mutate it.
+- `X-Allow-Classical`, `X-Skip-Verify`, and any `X-QSentinel-Override-*` header
+  are rejected before verification or forwarding.
+- With `require_ml_dsa = true`, every POST must carry a valid detached
+  ML-DSA-65 signature over the exact request bytes, timestamp, and nonce.
+- Revoked key fingerprints and replayed nonces are rejected.
+- With `allow_classical_fallback = false`, the TLS connection to the upstream
+  must negotiate `X25519MLKEM768` (TLS 1.3). If it does not, the connection is
+  closed before a single HTTP byte is sent.
+- Every rejection is appended to a SHA3-256 hash-chained JSONL audit log.
+
+`q-sentinel` protects traffic that flows through it. It does not attest the
+remote server beyond TLS, and it does not stop an agent that bypasses the proxy
+and talks to the upstream directly. Deploy it as the only upstream the client
+is configured to use.
 
 ## Architecture
 
 ```
-Python generator ──proposes──▶ scenario JSON
-                                   │
-MCP clients ──tools──▶ q-sentinel-mcp ──▶ Rust core
-                                   │
-                         ┌─────────┴──────────┐
-                         │ crypto   policy    │
-                         │ identity replay    │
-                         │ handshake report   │
-                         └─────────┬──────────┘
-                                   ▼
-                      JSON + Markdown evidence
+src/
+  policy.rs   strict TOML load, validation, override-header detection
+  crypto.rs   ML-DSA-65 keygen/sign/verify, envelope binding, replay guard
+  audit.rs    hash-chained JSONL writer and chain verifier
+  proxy.rs    axum server, TLS group enforcement, upstream forwarding
+  main.rs     keygen / proxy / sign / audit-check CLI
+tests/
+  adversarial_harness.rs   live TLS mock upstream + proxy socket tests
 ```
 
-Repository layout:
+Signed message:
 
 ```
-q-sentinel/
-├── crates/
-│   ├── qs-core/        # crypto, policy, identity, replay, handshake, benchmark, report
-│   ├── qs-cli/         # `q-sentinel` binary
-│   └── qs-mcp/         # MCP stdio server
-├── configs/            # policy TOML profiles
-├── python/             # OpenRouter generator + verifier + tests
-├── docs/               # methodology
-├── .claude/skills/     # Claude skill
-├── Dockerfile
-└── docker-compose.yml
+"q-sentinel-envelope-v1\n"
+|| decimal(timestamp) || "\n"
+|| lowercase-hex(nonce) || "\n"
+|| SHA3-256(body)
 ```
 
----
+Required headers:
 
-## Security model
+```
+X-QSentinel-Sig        hex ML-DSA-65 signature
+X-QSentinel-PubKey     hex ML-DSA-65 verifying key
+X-QSentinel-Timestamp  Unix seconds
+X-QSentinel-Nonce      16 random bytes, hex
+```
 
-**Trust boundaries**
+Policy (`policy.example.toml`):
 
-- AI models propose scenarios and prose. They never write policy and never determine findings.
-- Every reported outcome traces to a deterministic check in `qs-core`. Missing evidence yields INCONCLUSIVE, not VULNERABLE.
-- MCP tools run checks; they cannot mutate policy, registries or results.
-- Policies are static, fingerprinted and optionally pinned.
+```toml
+schema_version = 1
+allow_classical_fallback = false
+require_ml_dsa = true
+replay_window_secs = 300
+revoked_key_sha3 = []
+# upstream_ca_pem = "certs/private-ca.pem"
+```
 
-**Out of scope**
+`revoked_key_sha3` entries are the SHA3-256 fingerprints printed by `keygen`.
+`upstream_ca_pem` optionally adds a private CA bundle to the Mozilla roots.
 
-- OS or hypervisor compromise.
-- Side-channel analysis of the RustCrypto implementations.
-- Classical cryptography strength evaluation.
-- Production key management, HSM integration, or TLS interoperability.
-- Formal security proofs of the laboratory protocol.
+## Build and test
 
----
+Rust 1.85+.
 
-## Limitations and assumptions
+```sh
+cargo build --release
+cargo test
+cargo test --release
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+```
 
-- The negotiation protocol is a **laboratory model**, not a production transport. It is not TLS and must not be deployed as one.
-- `ml-kem` and `ml-dsa` (RustCrypto) are maintained and specification-conformant but have **not received an independent public audit**. Production users should evaluate an audited backend such as libcrux or OpenSSL 3.5.
-- Classical suites appear only as identifiers; downgrade findings describe negotiation behavior, not classical cryptographic strength.
-- Identity and replay checks use a portable registry and in-memory cache, suitable for reproducible experiments — not a distributed trust system.
-- Results measure this framework's enforcement logic under controlled conditions; they are not a formal security guarantee for any third-party product.
-- Absence of a finding is not proof of security.
+`cargo test` runs 20 unit tests and 8 integration tests. The integration suite
+generates a private CA, starts a real rustls TLS mock upstream, runs the real
+`q-sentinel` binary on an ephemeral port, and drives it over TCP. It covers:
 
-Full details: [docs/METHODOLOGY.md](docs/METHODOLOGY.md).
+- `test_valid_pqc_and_ml_dsa_passes`
+- `test_blocks_classical_tls_downgrade`
+- `test_blocks_prompt_injected_header_override`
+- `test_blocks_tampered_jsonrpc_payload`
+- `test_blocks_replay_attack`
+- `test_blocks_revoked_key`
+- `test_sign_command_emits_verifiable_headers`
+- `test_measures_proxy_overhead`
 
----
+## Usage
 
-## Contributing
+```sh
+# 1. Generate an ML-DSA-65 keypair.
+q-sentinel keygen --out-dir ./keys
 
-Issues and pull requests are welcome. Include a reproducible scenario or test with any bug report. See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+# 2. Copy and review the policy.
+cp policy.example.toml policy.toml
+
+# 3. Start the proxy in front of a remote MCP server.
+q-sentinel proxy \
+  --policy ./policy.toml \
+  --listen 127.0.0.1:8443 \
+  --upstream https://mcp.example.com \
+  --audit-log ./audit.jsonl
+```
+
+Sign a request body and send it:
+
+```sh
+q-sentinel sign --privkey ./keys/agent.priv --file request.json
+
+# The command prints the four X-QSentinel-* headers. Attach them verbatim:
+curl -s http://127.0.0.1:8443/mcp \
+  -H "content-type: application/json" \
+  -H "X-QSentinel-Sig: ..." \
+  -H "X-QSentinel-PubKey: ..." \
+  -H "X-QSentinel-Timestamp: ..." \
+  -H "X-QSentinel-Nonce: ..." \
+  --data-binary @request.json
+```
+
+Point a Streamable HTTP MCP client at `http://127.0.0.1:8443/mcp` and have it
+attach those headers to each request. `q-sentinel` is an HTTP proxy, not a
+stdio-to-HTTP bridge.
+
+Health check: `GET /healthz` prints the policy digest and enforcement flags.
+Only `POST` is proxied; all other methods return 405.
+
+## Audit log
+
+```sh
+q-sentinel audit-check --log ./audit.jsonl
+```
+
+Each line is `{seq, ts_unix, event, detail, prev_hash, hash}` where
+
+```
+hash = SHA3-256(prev_hash_bytes || seq_le || ts_le || event || 0x1f || detail)
+```
+
+Editing, deleting, or reordering an entry breaks verification. The proxy
+refuses to start if it is pointed at a broken chain.
+
+## Measured latency
+
+Measured on this machine, not illustrative:
+
+- CPU: Intel Core i7-13650HX
+- OS: Windows 11, rustc 1.100.1
+- Build: `--release`
+
+| Measurement | Result |
+| --- | --- |
+| Proxy round trip, signed request, fresh TLS 1.3 upstream connection (`test_measures_proxy_overhead`, 100 sequential requests) | median 4.9 ms, p95 21.7 ms, max 33.4 ms |
+| ML-DSA-65 verification (`crypto::tests::verify_cost_is_measured_not_guessed`, 200 ops) | 238.8 µs/op |
+
+Reproduce:
+
+```sh
+cargo test --release --test adversarial_harness test_measures_proxy_overhead -- --nocapture
+cargo test --release --lib crypto::tests::verify_cost_is_measured_not_guessed -- --nocapture
+```
+
+The round trip includes a new TLS handshake to the upstream on every request
+and client-side request signing outside the timed section. Numbers will vary by
+CPU and loopback stack.
+
+## Security assumptions and limits
+
+- The policy file is trusted input. Its directory permissions are the
+  operator's responsibility; a tampered policy is still loaded at startup.
+- `keygen` writes the 32-byte seed as hex. Unix permissions are set to `0600`;
+  on Windows, file ACLs must be set by the operator.
+- The replay cache is in memory and resets on restart. Timestamp freshness
+  still limits nonce reuse to the replay window.
+- The TLS group check observes the proxy's own upstream handshake. It is not
+  remote attestation.
+- Bodies are capped at 2 MiB. Streaming/SSE responses are not supported.
+- The `ml-dsa` crate is the RustCrypto FIPS 204 implementation and has not
+  received an independent public audit; evaluate an audited backend before
+  production deployment.
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
-
-## Disclaimer
-
-Q-SENTINEL is a security research tool. Run adversarial suites only against systems you own or are explicitly authorized to test.
+MIT.

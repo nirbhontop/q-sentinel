@@ -1,0 +1,17 @@
+# q-sentinel policy. Loaded once at startup; never mutable at runtime.
+schema_version = 1
+
+# When false, the upstream TLS handshake must negotiate X25519MLKEM768.
+allow_classical_fallback = false
+
+# When true, every POST must carry a valid ML-DSA-65 envelope.
+require_ml_dsa = true
+
+# Requests whose timestamps drift outside this window are rejected.
+replay_window_secs = 300
+
+# SHA3-256 fingerprints of revoked ML-DSA-65 public keys, lowercase hex.
+revoked_key_sha3 = []
+
+# Optional PEM bundle added to the Mozilla trust roots for the upstream.
+# upstream_ca_pem = "certs/private-ca.pem"

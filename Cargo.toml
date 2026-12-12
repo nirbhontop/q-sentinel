@@ -1,40 +1,47 @@
-[workspace]
-resolver = "2"
-members = [
-    "crates/qs-core",
-    "crates/qs-cli",
-    "crates/qs-mcp",
-]
-
-[workspace.package]
-version = "0.1.1"
+[package]
+name = "q-sentinel"
+version = "0.1.0"
 edition = "2021"
-rust-version = "1.100"
+rust-version = "1.85"
+description = "Local enforcing proxy and ML-DSA-65 envelope verifier for MCP JSON-RPC traffic"
 license = "MIT"
-description = "Deterministic post-quantum cryptographic policy enforcement and adversarial testing for AI agent ecosystems"
 
-[workspace.dependencies]
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-toml = "0.8"
-thiserror = "2.0"
-sha2 = "0.10"
-hkdf = "0.12"
-hmac = "0.12"
-hex = "0.4"
-zeroize = { version = "1.8", features = ["derive"] }
-rand = "0.9"
-chrono = { version = "0.4", features = ["serde"] }
+[lib]
+name = "q_sentinel"
+path = "src/lib.rs"
+
+[[bin]]
+name = "q-sentinel"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.8"
 clap = { version = "4.5", features = ["derive"] }
-anyhow = "1.0"
-tempfile = "3.14"
-hybrid-array = { version = "0.4", features = ["extra-sizes"] }
-ml-kem = { version = "0.3.7", features = ["getrandom", "zeroize"] }
-ml-dsa = { version = "0.1.3", features = ["zeroize"] }
+hex = "0.4"
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+ml-dsa = "0.1.3"
+rand = "0.8"
+rustls = "0.23"
+rustls-pemfile = "2"
+sha3 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+subtle = "2"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "signal", "sync", "fs"] }
+tokio-rustls = "0.26"
+toml = "0.8"
+webpki-roots = "1"
+
+[dev-dependencies]
+bytes = "1"
+rcgen = "0.13"
+tempfile = "3"
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
-
-[profile.dev]
-opt-level = 1
