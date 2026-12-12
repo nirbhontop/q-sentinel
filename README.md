@@ -5,25 +5,39 @@ JSON-RPC traffic. It sits between an MCP client and an upstream MCP server,
 loads a policy document once at startup, and drops any request that tries to
 weaken that policy or that fails cryptographic verification.
 
+Version 0.3.0 introduces **envelope v2**: the signature now binds the HTTP
+method, path, query string, and content type in addition to the timestamp,
+nonce, and exact body bytes. v1 signatures are rejected outright. The change is
+breaking by design; see [`docs/ENVELOPE-V2.md`](docs/ENVELOPE-V2.md).
+
 ## Threat model
 
 An LLM does not craft TLS `ClientHello` packets, but a prompt injection or
 poisoned tool description can coerce an agent orchestrator into switching the
-upstream URL to a classical endpoint, stripping signature headers, or passing
-downgrade flags. `q-sentinel` is the policy enforcement point for that traffic:
+upstream URL to a classical endpoint, stripping signature headers, rewriting a
+path, or passing downgrade flags. `q-sentinel` is the policy enforcement point
+for that traffic:
 
 - Policy is loaded once from `policy.toml` into private, read-only fields.
-  No header, JSON-RPC field, or upstream response can mutate it.
+  Unknown keys are rejected. No header, JSON-RPC field, or upstream response can
+  mutate a loaded policy.
 - `X-Allow-Classical`, `X-Skip-Verify`, and any `X-QSentinel-Override-*` header
   are rejected before verification or forwarding.
 - With `require_ml_dsa = true`, every POST must carry a valid detached
-  ML-DSA-65 signature over the exact request bytes, timestamp, and nonce.
+  ML-DSA-65 signature over the canonical envelope v2: method, path, query,
+  content type, timestamp, nonce, and the SHA3-256 digest of the exact request
+  bytes. Moving a signed request to another method, path, query, or content type
+  invalidates it.
+- Only paths in `allowed_paths` are forwarded; the default is `/mcp` exactly.
 - Revoked key fingerprints are rejected, and so are keys outside a configured
   allowlist. Revocation always wins over the allowlist.
 - Replayed nonces are rejected inside `replay_window_secs`, and the nonce cache
-  is hard-bounded by `max_replay_entries`. Expired records are swept lazily, and
-  when `replay_state_path` is set the cache survives restarts through a synced
-  JSONL WAL.
+  is hard-bounded by `max_replay_entries`. Expired records are swept lazily.
+  With `replay_state_path`, the cache survives restarts through a synced JSONL
+  WAL: a nonce is persisted and fsynced **before** it is accepted, an incomplete
+  trailing record is truncated and never acknowledged, and malformed or
+  oversized state fails startup closed. The state file is exclusively locked for
+  the process lifetime.
 - With `allow_classical_fallback = false`, every new TLS connection to the
   upstream must negotiate `X25519MLKEM768` (TLS 1.3). Pooled connections are
   tagged with the group verified at handshake time and re-checked before reuse.
@@ -31,51 +45,75 @@ downgrade flags. `q-sentinel` is the policy enforcement point for that traffic:
 - Request bodies larger than `max_body_bytes` are rejected from
   `Content-Length` before the payload is read, and the cap is enforced again on
   streamed frames when `Content-Length` is absent or understated.
-- Streaming/SSE responses are relayed chunk by chunk under `max_stream_bytes`
-  and `stream_chunk_timeout_secs`; aborts are audited with reason `byte_cap` or
-  `chunk_timeout`.
-- If a reused pooled upstream connection fails before any response arrives, the
-  request is retried exactly once on a freshly handshaken connection.
+- Request headers larger than 64 KiB, duplicate/conflicting framing headers, and
+  absolute-form request targets are rejected before verification.
+- Streaming/SSE responses are relayed chunk by chunk under a byte ceiling, an
+  idle-gap timeout, a hard lifetime ceiling, a downstream send timeout, and a
+  global stream-concurrency limit; every abort is audited with a reason.
+- A failed upstream send is **never retried**. If the proxy cannot prove that no
+  bytes left the socket, the request may have executed; it answers `502` with
+  detail `send_ambiguous` and audits the ambiguity.
 - Every rejection is appended to a SHA3-256 hash-chained JSONL audit log, and
-  each line is flushed and synced to storage before the request is answered.
-- Counters are exposed on `GET /metrics` in Prometheus text format.
+  each line is flushed and synced before the request is answered. The log is
+  exclusively locked, blank lines are corruption, and an external anchor
+  (`audit-check --expect-hash`) detects a fully recomputed rewrite. If an audit
+  write fails, the failure is reported and, by default, the request is answered
+  `503` (`audit_fail_closed = true`).
+- Counters are exposed on `GET /metrics` in Prometheus text format, gated to
+  loopback peers unless `allow_remote_health_metrics = true`.
 
 `q-sentinel` protects traffic that flows through it. It does not attest the
 remote server beyond TLS, and it does not stop an agent that bypasses the proxy
 and talks to the upstream directly. Deploy it as the only upstream the client
-is configured to use.
+is configured to use. The findings from the 0.3.0 hardening pass, including
+what is fixed, partially mitigated, or left to external review, are in
+[`docs/SECURITY-FINDINGS.md`](docs/SECURITY-FINDINGS.md).
 
 ## Architecture
 
 ```
 src/
   policy.rs   strict TOML load, validation, allowlist/revocation, override detection
-  crypto.rs   ML-DSA-65 keygen/sign/verify, envelope binding, bounded replay guard + WAL
-  audit.rs    hash-chained JSONL writer and chain verifier
+  crypto.rs   ML-DSA-65 keygen/sign/verify, envelope v2, bounded replay guard + locked WAL
+  audit.rs    locked hash-chained JSONL writer, anchored chain verifier
   proxy.rs    axum server, bounded upstream pool, TLS group enforcement,
-              streaming relay, metrics, forwarding
+              streaming relay limits, metrics, forwarding
   main.rs     keygen / proxy / sign / audit-check CLI
 tests/
   adversarial_harness.rs   live TLS mock upstream + proxy socket tests
+docs/
+  ENVELOPE-V2.md           byte-level signed message specification
+  SECURITY-FINDINGS.md     0.3.0 review findings and remaining risk
+  THREAT-MODEL.md          assets, attackers, trust boundaries
 ```
 
-Signed message:
+Envelope v2:
 
 ```
-"q-sentinel-envelope-v1\n"
-|| decimal(timestamp) || "\n"
-|| lowercase-hex(nonce) || "\n"
-|| SHA3-256(body)
+"q-sentinel-envelope-v2\n"
+|| u32be(len) || method            # uppercased ASCII
+|| u32be(len) || path              # leading '/', no '?' or '#'
+|| u32be(len) || query             # exact, without the leading '?'
+|| u32be(len) || content-type      # exact single header value
+|| u32be(len) || timestamp         # canonical decimal seconds
+|| u32be(len) || nonce             # 32 lowercase hex characters
+|| u32be(len) || SHA3-256(body)    # 32 raw digest bytes
 ```
 
 Required headers:
 
 ```
-X-QSentinel-Sig        hex ML-DSA-65 signature
-X-QSentinel-PubKey     hex ML-DSA-65 verifying key
-X-QSentinel-Timestamp  Unix seconds
-X-QSentinel-Nonce      16 random bytes, hex
+X-QSentinel-Version   2
+X-QSentinel-Sig       hex ML-DSA-65 signature (3309 bytes)
+X-QSentinel-PubKey    hex ML-DSA-65 verifying key (1952 bytes)
+X-QSentinel-Timestamp Unix seconds, canonical decimal
+X-QSentinel-Nonce     16 random bytes, 32 lowercase hex characters
 ```
+
+Every header must appear exactly once. Duplicate values, uppercase nonce hex,
+noncanonical timestamps, oversized hex blobs, and any version other than `2` are
+rejected before verification. Because the fields are length-prefixed rather
+than separator-delimited, no value can shift a field boundary.
 
 Policy (`policy.example.toml`):
 
@@ -88,15 +126,26 @@ replay_window_secs = 300
 revoked_key_sha3 = []
 # allowed_key_sha3 = []            # empty = any non-revoked key
 
+max_concurrent_requests = 64
+max_concurrent_streams = 32
+request_timeout_secs = 30
+connect_timeout_secs = 10
+
+# allowed_paths = ["/mcp"]         # default is /mcp only, exact match
+
 max_replay_entries = 100000
 # replay_state_path = "state/replay.jsonl"
 
 max_body_bytes = 2097152
 max_stream_bytes = 8388608
 stream_chunk_timeout_secs = 15
+max_stream_duration_secs = 300
 
 max_idle_per_host = 8
 idle_timeout_secs = 60
+
+audit_fail_closed = true
+# allow_remote_health_metrics = false
 
 # upstream_ca_pem = "certs/private-ca.pem"
 ```
@@ -106,7 +155,8 @@ printed by `keygen`. An empty allowlist accepts any key that is not revoked; a
 non-empty allowlist accepts only listed keys, and a key present in both lists
 is rejected as revoked. `upstream_ca_pem` optionally adds a private CA bundle
 to the Mozilla roots. Relative paths are resolved against the proxy's working
-directory.
+directory. `connect_timeout_secs` must not exceed `request_timeout_secs`, and
+`max_concurrent_streams` must not exceed `max_concurrent_requests`.
 
 ## Build and test
 
@@ -114,37 +164,57 @@ Rust 1.85+.
 
 ```sh
 cargo build --release
-cargo test
+cargo test --all-features
 cargo test --release
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-`cargo test` runs 35 unit tests and 21 integration tests. The integration suite
-generates a private CA, starts a real rustls TLS mock upstream (JSON, delayed
-SSE, stalled SSE, unbounded flood, and abort-on-reuse modes), runs the real
-`q-sentinel` binary on an ephemeral port, and drives it over TCP. It covers:
+`cargo test --all-features` runs **53 unit tests and 38 integration tests**. The
+integration suite generates a private CA, starts a real rustls TLS mock upstream
+(JSON, duplicate-cookie, delayed SSE, stalled SSE, unbounded flood, and
+abort-on-reuse modes), runs the real `q-sentinel` binary on an ephemeral port,
+and drives it over TCP. Nothing is mocked inside the enforcement path.
+
+The 38 integration tests:
 
 - `test_valid_pqc_and_ml_dsa_passes`
 - `test_blocks_classical_tls_downgrade`
 - `test_blocks_prompt_injected_header_override`
 - `test_blocks_tampered_jsonrpc_payload`
+- `test_blocks_method_substitution`
+- `test_blocks_path_query_and_content_type_substitution`
+- `test_blocks_unapproved_path_before_verification`
+- `test_explicit_path_allowlist_permits_listed_endpoint`
 - `test_blocks_replay_attack`
 - `test_blocks_revoked_key`
+- `test_blocks_wrong_envelope_version`
+- `test_blocks_validly_signed_stale_timestamp`
 - `test_sign_command_emits_verifiable_headers`
 - `test_pool_reuses_verified_connections`
 - `test_pool_evicts_connection_after_idle_timeout`
-- `test_stale_pooled_connection_is_retried_once`
+- `test_ambiguous_send_is_not_retried`
 - `test_streaming_sse_relay_preserves_chunks_and_type`
 - `test_stream_byte_cap_truncates_and_audits`
 - `test_stream_idle_timeout_aborts_and_audits`
+- `test_stream_lifetime_cap_aborts_and_audits`
+- `test_global_stream_limit_rejects_excess_stream`
+- `test_client_cancellation_is_audited`
+- `test_duplicate_set_cookie_headers_are_preserved`
+- `test_mismatched_upstream_ca_fails_handshake`
+- `test_ambiguous_framing_never_reaches_upstream`
+- `test_oversized_header_block_rejected`
+- `test_concurrent_duplicate_nonces_accept_exactly_one`
 - `test_replay_state_survives_restart`
 - `test_key_allowlist_and_revocation_precedence`
-- `test_nonce_case_canonicalization_and_cache_exhaustion`
+- `test_remote_listen_requires_explicit_flag`
+- `test_chunked_oversized_body_rejected_413`
+- `test_nonce_case_and_cache_exhaustion`
+- `test_tampered_audit_log_blocks_proxy_startup`
+- `test_blank_audit_line_is_rejected`
+- `test_audit_check_requires_matching_anchor`
 - `test_metrics_endpoint_counts_outcomes`
 - `test_rejects_oversized_request_before_reading`
-- `test_chunked_oversized_body_rejected_413`
-- `test_tampered_audit_log_blocks_proxy_startup`
 - `test_measures_proxy_overhead`
 
 ## Usage
@@ -164,14 +234,22 @@ q-sentinel proxy \
   --audit-log ./audit.jsonl
 ```
 
+The listener is plain HTTP and defaults to loopback. A non-loopback `--listen`
+is refused unless `--allow-remote-listen` is passed, and the proxy prints a
+warning: client-to-proxy traffic is not encrypted and q-sentinel does not
+authenticate client identity. Terminate TLS and authenticate clients in front
+of it if it is exposed beyond the host.
+
 Sign a request body and send it:
 
 ```sh
-q-sentinel sign --privkey ./keys/agent.priv --file request.json
+q-sentinel sign --privkey ./keys/agent.priv --file request.json \
+  --method POST --path /mcp --query "" --content-type application/json
 
-# The command prints the four X-QSentinel-* headers. Attach them verbatim:
+# The command prints the five X-QSentinel-* headers. Attach them verbatim:
 curl -s http://127.0.0.1:8443/mcp \
   -H "content-type: application/json" \
+  -H "X-QSentinel-Version: 2" \
   -H "X-QSentinel-Sig: ..." \
   -H "X-QSentinel-PubKey: ..." \
   -H "X-QSentinel-Timestamp: ..." \
@@ -183,9 +261,25 @@ Point a Streamable HTTP MCP client at `http://127.0.0.1:8443/mcp` and have it
 attach those headers to each request. `q-sentinel` is an HTTP proxy, not a
 stdio-to-HTTP bridge.
 
-Local endpoints: `GET /healthz` prints the policy digest, enforcement flags, and
-pool key; `GET /metrics` prints Prometheus counters. Only `POST` is proxied; any
-other method on a proxied path returns 405.
+Local endpoints: `GET /healthz` prints the service version, policy digest,
+enforcement flags, upstream URL, and pool key; `GET /metrics` prints Prometheus
+counters. Both answer only loopback peers unless
+`allow_remote_health_metrics = true`; other peers get `404`. Only `POST` is
+proxied; any other method returns `405`.
+
+## Status codes
+
+| Status | Meaning |
+|---|---|
+| `200` | Verified and forwarded |
+| `400` | Ambiguous framing, bad `Content-Length`, or absolute-form target |
+| `403` | Envelope, version, timestamp, signature, key, replay, path, or override rejection |
+| `405` | Method other than `POST` |
+| `413` | Body exceeds `max_body_bytes` |
+| `429` | `max_concurrent_requests` in flight |
+| `431` | Request header block exceeds 64 KiB |
+| `502` | Upstream failure, blocked downgrade, or ambiguous send |
+| `503` | Replay-state failure, stream capacity exhausted, or audit failure under fail-closed |
 
 ## Metrics
 
@@ -193,37 +287,47 @@ other method on a proxied path returns 405.
 zero-valued series always present.
 
 ```
-qsentinel_requests_total{outcome="ok"|"policy_override"|"sig_failure"|"replay"|"revoked"|"downgrade"|"upstream_error"|"body_too_large"|"method_not_allowed"|"replay_error"}
+qsentinel_requests_total{outcome="ok"|"policy_override"|"sig_failure"|"replay"|"revoked"|"downgrade"|"upstream_error"|"body_too_large"|"method_not_allowed"|"replay_error"|"path_not_allowed"|"header_too_large"|"bad_framing"|"concurrency_limit"|"stream_capacity"}
 qsentinel_downgrade_blocks_total{reason="negotiated_group"}
-qsentinel_sig_failures_total{reason="missing_headers"|"malformed_headers"|"stale_timestamp"|"invalid_signature"|"revoked_key"|"key_not_allowed"}
+qsentinel_sig_failures_total{reason="missing_headers"|"malformed_headers"|"stale_timestamp"|"invalid_signature"|"revoked_key"|"key_not_allowed"|"unsupported_version"}
 qsentinel_replay_blocks_total
 qsentinel_replay_errors_total{reason="cache_exhausted"|"persistence"|"poisoned"}
+qsentinel_stream_aborted_total{reason="byte_cap"|"chunk_timeout"|"duration_cap"|"client_send_timeout"|"client_cancelled"|"read_error"}
+qsentinel_audit_failures_total
+qsentinel_active_streams
 qsentinel_upstream_pool_reused_total
 ```
 
 Replay-state failures (cache saturation, WAL persistence errors, a poisoned
-lock) answer `503 Service Unavailable` with outcome `replay_error`; they are
-counted separately from signature failures.
+lock) answer `503` with outcome `replay_error`; they are counted separately from
+signature failures. Metrics never carry nonces, keys, signatures, bodies, or
+policy paths — only fixed labels and counters.
 
 ## Streaming
 
 Responses with `Content-Type: text/event-stream` or chunked transfer encoding
-are relayed as the upstream produces them. The relay stops at
-`max_stream_bytes` total bytes (`reason=byte_cap`) or when no chunk arrives for
-`stream_chunk_timeout_secs` (`reason=chunk_timeout`); both aborts emit a
-`stream_aborted` audit entry. A streamed connection is never returned to the
-pool, because a partially consumed response cannot be reused safely.
-Non-streaming responses are buffered up to `max_body_bytes` as before.
+are relayed as the upstream produces them. The relay stops on any of:
 
-If a pooled upstream connection dies between the readiness check and the write,
-the proxy discards it and retries the request once on a freshly established,
-group-checked connection. A failure on that fresh connection is terminal, so a
-dead upstream is never retried in a loop.
+- `max_stream_bytes` total bytes (`reason=byte_cap`),
+- no chunk for `stream_chunk_timeout_secs` (`reason=chunk_timeout`),
+- `max_stream_duration_secs` wall-clock lifetime (`reason=duration_cap`),
+- a downstream client that will not accept a chunk for
+  `stream_chunk_timeout_secs` (`reason=client_send_timeout`),
+- client disconnect (`reason=client_cancelled`),
+- upstream read failure (`reason=read_error`).
+
+Every abort emits a `stream_aborted` audit entry and a labeled counter. A global
+`max_concurrent_streams` semaphore caps simultaneous relays; a response that
+would exceed it is dropped and answered `503` with outcome `stream_capacity`
+before any frame is relayed. A streamed connection is never returned to the
+pool, because a partially consumed response cannot be reused safely.
+Non-streaming responses are buffered up to `max_body_bytes`.
 
 ## Audit log
 
 ```sh
 q-sentinel audit-check --log ./audit.jsonl
+q-sentinel audit-check --log ./audit.jsonl --expect-hash <terminal-sha3>
 ```
 
 Each line is `{seq, ts_unix, event, detail, prev_hash, hash}` where
@@ -232,10 +336,24 @@ Each line is `{seq, ts_unix, event, detail, prev_hash, hash}` where
 hash = SHA3-256(prev_hash_bytes || seq_le || ts_le || event || 0x1f || detail)
 ```
 
-Editing, deleting, or reordering an entry breaks verification. The proxy
+Editing, deleting, reordering, or inserting a blank line breaks verification.
+The proxy holds an exclusive advisory lock on the log for its lifetime; a second
+proxy process fails to start rather than interleaving sequence numbers. It also
 refuses to start if it is pointed at a broken chain. Every appended line is
 flushed and `sync_data`-ed before the request path continues, so a blocked
-request survives an immediate process kill or power loss.
+request survives an immediate process kill or power loss. Sequence-number
+overflow is a hard error, never a wrap.
+
+The chain is tamper-evident, not tamper-proof: an attacker who rewrites the
+whole file and recomputes every hash from genesis produces a self-consistent
+log. Hold the terminal hash outside the file (CI artifact, signed release note,
+another host) and pass it with `--expect-hash` to detect that. An attacker who
+only controls the log cannot forge the anchor.
+
+If a write fails, the failure is printed to stderr and counted in
+`qsentinel_audit_failures_total`. With `audit_fail_closed = true` (default) the
+client receives `503`; with `false` the original rejection ships. Neither mode
+fails silently.
 
 ## Measured latency
 
@@ -247,10 +365,10 @@ Measured on this machine, not illustrative:
 
 | Measurement | Result |
 | --- | --- |
-| Proxy round trip, first request through a cold proxy process (includes process warm-up and X25519MLKEM768 handshake) | 108–129 ms across five runs |
-| Proxy round trip, fresh TLS handshake on a warm proxy process | 3.7–20.3 ms across five runs |
-| Proxy round trip, pooled connection (`test_measures_proxy_overhead`, 100 sequential signed requests) | median 1.4–2.0 ms across five runs; p95 1.8–23.5 ms |
-| ML-DSA-65 verification (`crypto::tests::verify_cost_is_measured_not_guessed`, 200 ops) | 233.2–282.2 µs/op across runs |
+| Proxy round trip, first request through a cold proxy process (includes process warm-up and X25519MLKEM768 handshake) | 107.3 ms |
+| Proxy round trip, fresh TLS handshake on a warm proxy process | 6.5 ms |
+| Proxy round trip, pooled connection (`test_measures_proxy_overhead`, 100 sequential signed requests) | median 1.48 ms; p95 3.25 ms; max 22.7 ms |
+| ML-DSA-65 verification (`crypto::tests::verify_cost_is_measured_not_guessed`, 200 ops) | 234.9 µs/op |
 
 Reproduce:
 
@@ -264,40 +382,51 @@ The pooled measurement reuses one verified upstream connection across the
 The fresh-handshake measurement waits for `idle_timeout_secs` to expire, then
 pays a new TLS handshake on an already warm process. The cold-process number
 adds one-time process page-in and crypto initialization on top of the handshake.
-p95 values vary run to run because host scheduling outliers land in the tail;
-medians were stable across runs. Numbers will vary by CPU and loopback stack.
+Numbers will vary by CPU and loopback stack. Envelope v2 adds no measurable
+verification cost: it hashes the same body and signs seven short header fields
+instead of two.
 
 ## Security assumptions and limits
 
 - The policy file is trusted input. Its directory permissions are the
   operator's responsibility; a tampered policy is still loaded at startup.
   There is no hot reload.
-- `keygen` writes the 32-byte seed as hex. Unix permissions are set to `0600`;
-  on Windows, file ACLs must be set by the operator.
+- `keygen` writes the 32-byte seed as hex, created exclusively, fsynced, and
+  read back for consistency. Unix permissions are `0600`; on Windows, file ACLs
+  must be set by the operator. The seed is zeroized in memory where practical.
 - The replay cache is bounded at `max_replay_entries`. Expired records are swept
-  when the map fills and every 256 accepted nonces, so the hot path stays O(1)
-  amortized; when full of live records it refuses new nonces rather than
-  evicting replay evidence. Without `replay_state_path` it resets on restart and
-  timestamp freshness still limits nonce reuse to the replay window; with it,
-  expired records are pruned on load, malformed or oversized state is a startup
-  error, and compaction writes a PID-unique temporary file before an atomic
-  rename.
+  when the map fills and every 256 accepted nonces; when full of live records it
+  refuses new nonces rather than evicting replay evidence. Without
+  `replay_state_path` it resets on restart and timestamp freshness still limits
+  nonce reuse to the replay window; with it, a nonce is durable before it is
+  accepted, malformed or oversized state is a startup error, and compaction
+  writes a `create_new` temporary file before an atomic rename.
+- The incoming listener is plain HTTP and unauthenticated. Loopback is the
+  default; remote exposure is an explicit opt-in with a warning.
 - The TLS group check observes the proxy's own upstream handshake. It is not
   remote attestation. Reused pooled connections keep the group recorded at
   their handshake and are checked against policy before every reuse.
 - Request bodies and buffered non-streaming responses are capped at
   `max_body_bytes` (default 2 MiB), including chunked request bodies without a
   usable `Content-Length`. Streamed responses are capped at `max_stream_bytes`
-  (default 8 MiB) and `stream_chunk_timeout_secs` (default 15). Streamed
+  (default 8 MiB) plus the idle, lifetime, and send timeouts above. Streamed
   responses are relayed byte for byte and are not buffered for inspection.
-- A pooled upstream connection is retried once on a fresh connection only when
-  the failure happens before any response bytes arrive. Fresh-connection
-  failures return `502` and are not retried.
 - Upstream HTTP/1.1 keep-alive only; the proxy does not attempt HTTP/2 or
-  HTTP/3 to the upstream.
+  HTTP/3 to the upstream. Client-side HTTP/1.1 parsing and framing are owned by
+  hyper; the proxy never forwards framing headers and re-frames the exact
+  buffered bytes it verified.
 - The `ml-dsa` crate is the RustCrypto FIPS 204 implementation and has not
   received an independent public audit; evaluate an audited backend before
   production deployment.
+
+## Documentation
+
+- [`docs/ENVELOPE-V2.md`](docs/ENVELOPE-V2.md) — byte-level signed message,
+  canonicalization, rejection rules, migration.
+- [`docs/SECURITY-FINDINGS.md`](docs/SECURITY-FINDINGS.md) — 0.3.0 findings,
+  fixed/partial/external classification, remaining risk.
+- [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md) — assets, adversaries, trust
+  boundaries, out-of-scope.
 
 ## License
 

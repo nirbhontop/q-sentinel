@@ -2,24 +2,33 @@
 //!
 //! Request path:
 //!
-//! 1. Any policy-override header is rejected immediately.
+//! 1. Only `POST` reaches forwarding. Policy-override headers, oversized
+//!    header blocks, ambiguous framing, and paths outside `allowed_paths` are
+//!    rejected before a body is read.
 //! 2. Request bodies larger than `max_body_bytes` are rejected from the
-//!    `Content-Length` header before the payload is read.
-//! 3. If `require_ml_dsa` is set, the ML-DSA-65 envelope is verified against
-//!    the exact request bytes, the timestamp is checked against the replay
-//!    window, the key fingerprint is checked against revocation and allowlist
-//!    policy, and the nonce is checked for replay.
+//!    `Content-Length` header before the payload is read, and the streamed
+//!    read is capped independently.
+//! 3. If `require_ml_dsa` is set, the ML-DSA-65 envelope v2 is verified over
+//!    the canonical request (method, path, query, content-type, timestamp,
+//!    nonce, exact body bytes). The key fingerprint is checked against
+//!    revocation and allowlist policy, and the nonce is persisted before it is
+//!    accepted.
 //! 4. An upstream connection is taken from the bounded pool, or a new TLS 1.3
 //!    connection is established. New connections must negotiate
 //!    `X25519MLKEM768` when `allow_classical_fallback` is false. Pooled
 //!    connections carry the group they negotiated at establishment and are
-//!    re-checked before reuse.
+//!    re-checked before reuse. A failed send is never retried: once bytes may
+//!    have left the proxy, execution is ambiguous and is reported as a
+//!    controlled 502.
 //! 5. The request is forwarded. Streaming responses are relayed chunk by chunk
-//!    under a byte ceiling and an idle timeout; non-streaming responses are
-//!    buffered up to `max_body_bytes`.
+//!    under a byte ceiling, an idle timeout, a lifetime ceiling, and a global
+//!    concurrency limit; slow clients cannot hold an upstream connection open
+//!    forever. Non-streaming responses are buffered up to `max_body_bytes`.
 //!
-//! Every rejection is written to the hash-chained audit log. Counters are
-//! exposed on `GET /metrics` in Prometheus text format.
+//! Every rejection is written to the hash-chained audit log. If that write
+//! fails, the rejection still counts, stderr reports it, and
+//! `audit_fail_closed` decides whether the client sees the original rejection
+//! or a 503. Counters are exposed on `GET /metrics` in Prometheus text format.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -29,8 +38,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
-use axum::extract::State;
-use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING};
+use axum::extract::{ConnectInfo, State};
+use axum::http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, TRANSFER_ENCODING};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, Uri};
 use axum::routing::get;
 use axum::Router;
@@ -43,22 +52,20 @@ use rustls::{ClientConfig, RootCertStore};
 use serde_json::json;
 use thiserror::Error;
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsConnector;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::audit::AuditLog;
-use crate::crypto::{self, ReplayError, ReplayGuard};
-use crate::policy::{find_policy_override, is_override_header, Policy};
+use crate::crypto::{self, EnvelopeContext, ReplayError, ReplayGuard};
+use crate::policy::{find_policy_override, is_override_header, Policy, MAX_HEADER_BYTES};
 
-/// Total time allowed for one upstream round trip.
-pub const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(30);
 /// The only accepted hybrid group when classical fallback is disabled.
 pub const REQUIRED_PQC_GROUP: &str = "X25519MLKEM768";
 /// Backpressure buffer for relayed streaming chunks.
 pub const STREAM_CHANNEL_CAPACITY: usize = 16;
 
-const OUTCOMES: [&str; 10] = [
+const OUTCOMES: [&str; 15] = [
     "ok",
     "policy_override",
     "sig_failure",
@@ -69,18 +76,33 @@ const OUTCOMES: [&str; 10] = [
     "body_too_large",
     "method_not_allowed",
     "replay_error",
+    "path_not_allowed",
+    "header_too_large",
+    "bad_framing",
+    "concurrency_limit",
+    "stream_capacity",
 ];
 
-const SIG_REASONS: [&str; 6] = [
+const SIG_REASONS: [&str; 7] = [
     "missing_headers",
     "malformed_headers",
     "stale_timestamp",
     "invalid_signature",
     "revoked_key",
     "key_not_allowed",
+    "unsupported_version",
 ];
 
 const REPLAY_ERROR_REASONS: [&str; 3] = ["cache_exhausted", "persistence", "poisoned"];
+
+const STREAM_ABORT_REASONS: [&str; 6] = [
+    "byte_cap",
+    "chunk_timeout",
+    "duration_cap",
+    "client_send_timeout",
+    "client_cancelled",
+    "read_error",
+];
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
@@ -100,10 +122,24 @@ pub enum ProxyError {
     TlsConfig(String),
     #[error("replay state failed to initialize: {0}")]
     ReplayState(String),
+    #[error(
+        "refusing to listen on non-loopback address {0} without explicit remote-listen opt-in"
+    )]
+    RemoteListenRefused(SocketAddr),
     #[error("failed to bind listener: {0}")]
     Bind(#[from] std::io::Error),
     #[error("server error: {0}")]
     Serve(std::io::Error),
+}
+
+/// Refuse a non-loopback listener unless the operator opted in. The incoming
+/// listener is plain HTTP; this helper only gates exposure, it cannot encrypt.
+pub fn validate_listen(listen: SocketAddr, allow_remote: bool) -> Result<(), ProxyError> {
+    if listen.ip().is_loopback() || allow_remote {
+        Ok(())
+    } else {
+        Err(ProxyError::RemoteListenRefused(listen))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +154,11 @@ enum Outcome {
     BodyTooLarge = 7,
     MethodNotAllowed = 8,
     ReplayError = 9,
+    PathNotAllowed = 10,
+    HeaderTooLarge = 11,
+    BadFraming = 12,
+    ConcurrencyLimit = 13,
+    StreamCapacity = 14,
 }
 
 #[derive(Clone, Copy)]
@@ -128,6 +169,7 @@ enum SigReason {
     InvalidSignature = 3,
     RevokedKey = 4,
     KeyNotAllowed = 5,
+    UnsupportedVersion = 6,
 }
 
 #[derive(Clone, Copy)]
@@ -137,14 +179,26 @@ enum ReplayReason {
     Poisoned = 2,
 }
 
+#[derive(Clone, Copy)]
+enum StreamAbort {
+    ByteCap = 0,
+    ChunkTimeout = 1,
+    DurationCap = 2,
+    ClientSendTimeout = 3,
+    ClientCancelled = 4,
+    ReadError = 5,
+}
+
 #[derive(Default)]
 struct Metrics {
     outcomes: [AtomicU64; OUTCOMES.len()],
     sig_reasons: [AtomicU64; SIG_REASONS.len()],
     replay_errors: [AtomicU64; REPLAY_ERROR_REASONS.len()],
+    stream_aborts: [AtomicU64; STREAM_ABORT_REASONS.len()],
     downgrade_blocks: AtomicU64,
     replay_blocks: AtomicU64,
     pool_reused: AtomicU64,
+    audit_failures: AtomicU64,
 }
 
 impl Metrics {
@@ -172,11 +226,21 @@ impl Metrics {
         self.pool_reused.fetch_add(1, Ordering::Relaxed);
     }
 
+    fn inc_stream_abort(&self, reason: StreamAbort) {
+        self.stream_aborts[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn inc_audit_failure(&self) {
+        self.audit_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Deterministic Prometheus text exposition: fixed labels, fixed order,
     /// zero-valued series always present.
     fn render(&self) -> String {
         let mut out = String::new();
-        out.push_str("# HELP qsentinel_requests_total Proxy requests by terminal outcome.\n");
+        out.push_str(
+            "# HELP qsentinel_requests_total Proxy requests by outcome; stream aborts are counted separately.\n",
+        );
         out.push_str("# TYPE qsentinel_requests_total counter\n");
         for (index, label) in OUTCOMES.iter().enumerate() {
             let _ = writeln!(
@@ -217,6 +281,22 @@ impl Metrics {
                 self.replay_errors[index].load(Ordering::Relaxed)
             );
         }
+        out.push_str("# HELP qsentinel_stream_aborted_total Streaming relays aborted by reason.\n");
+        out.push_str("# TYPE qsentinel_stream_aborted_total counter\n");
+        for (index, label) in STREAM_ABORT_REASONS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "qsentinel_stream_aborted_total{{reason=\"{label}\"}} {}",
+                self.stream_aborts[index].load(Ordering::Relaxed)
+            );
+        }
+        out.push_str("# HELP qsentinel_audit_failures_total Audit writes that failed.\n");
+        out.push_str("# TYPE qsentinel_audit_failures_total counter\n");
+        let _ = writeln!(
+            out,
+            "qsentinel_audit_failures_total {}",
+            self.audit_failures.load(Ordering::Relaxed)
+        );
         out.push_str(
             "# HELP qsentinel_upstream_pool_reused_total Requests served on pooled connections.\n",
         );
@@ -426,13 +506,16 @@ struct ProxyState {
     tls: Arc<ClientConfig>,
     upstream: Upstream,
     pool: UpstreamPool,
-    metrics: Metrics,
+    metrics: Arc<Metrics>,
+    requests: Arc<Semaphore>,
+    streams: Arc<Semaphore>,
 }
 
 /// Runtime configuration assembled by the binary before the listener binds.
 pub struct ProxyConfig {
     pub policy: Arc<Policy>,
     pub listen: SocketAddr,
+    pub allow_remote_listen: bool,
     pub upstream: String,
     pub audit: Arc<AuditLog>,
 }
@@ -471,6 +554,16 @@ pub fn build_client_config(policy: &Policy) -> Result<Arc<ClientConfig>, ProxyEr
 
 /// Run the proxy until Ctrl-C.
 pub async fn run(config: ProxyConfig) -> Result<(), ProxyError> {
+    validate_listen(config.listen, config.allow_remote_listen)?;
+    if !config.listen.ip().is_loopback() {
+        eprintln!(
+            "q-sentinel: WARNING: listening on plain HTTP at {} (non-loopback). \
+             Client-to-proxy traffic is not encrypted and client identity is \
+             unauthenticated unless an authenticating TLS terminator sits in front.",
+            config.listen
+        );
+    }
+
     let upstream = Upstream::parse(&config.upstream)?;
     let tls = build_client_config(&config.policy)?;
     let guard = ReplayGuard::open(
@@ -493,7 +586,9 @@ pub async fn run(config: ProxyConfig) -> Result<(), ProxyError> {
         tls,
         upstream,
         pool,
-        metrics: Metrics::default(),
+        metrics: Arc::new(Metrics::default()),
+        requests: Arc::new(Semaphore::new(config.policy.max_concurrent_requests())),
+        streams: Arc::new(Semaphore::new(config.policy.max_concurrent_streams())),
     });
 
     let app = Router::new()
@@ -516,17 +611,33 @@ pub async fn run(config: ProxyConfig) -> Result<(), ProxyError> {
     use std::io::Write as _;
     let _ = std::io::stdout().flush();
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .map_err(ProxyError::Serve)
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .map_err(ProxyError::Serve)
 }
 
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
-async fn healthz(State(state): State<Arc<ProxyState>>) -> Response<Body> {
+fn peer_is_privileged(state: &ProxyState, peer: SocketAddr) -> bool {
+    peer.ip().is_loopback() || state.policy.allow_remote_health_metrics()
+}
+
+async fn healthz(
+    State(state): State<Arc<ProxyState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Response<Body> {
+    if !peer_is_privileged(&state, peer) {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Body::empty())
+            .unwrap_or_else(|_| Response::new(Body::empty()));
+    }
     json_response(
         StatusCode::OK,
         &json!({
@@ -542,12 +653,66 @@ async fn healthz(State(state): State<Arc<ProxyState>>) -> Response<Body> {
     )
 }
 
-async fn metrics_handler(State(state): State<Arc<ProxyState>>) -> Response<Body> {
+async fn metrics_handler(
+    State(state): State<Arc<ProxyState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+) -> Response<Body> {
+    if !peer_is_privileged(&state, peer) {
+        return Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Body::empty())
+            .unwrap_or_else(|_| Response::new(Body::empty()));
+    }
+    let mut rendered = state.metrics.render();
+    let active = state
+        .policy
+        .max_concurrent_streams()
+        .saturating_sub(state.streams.available_permits());
+    let _ = writeln!(
+        rendered,
+        "# HELP qsentinel_active_streams Currently relaying streaming responses.\n\
+         # TYPE qsentinel_active_streams gauge\n\
+         qsentinel_active_streams {active}"
+    );
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "text/plain; version=0.0.4; charset=utf-8")
-        .body(Body::from(state.metrics.render()))
+        .body(Body::from(rendered))
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+/// Structural framing checks that must run before the body is read. hyper
+/// rejects some of these during parsing; repeating them here keeps the rule
+/// explicit and catches anything that reaches the handler.
+fn validate_request_framing(headers: &HeaderMap) -> Result<(), &'static str> {
+    let content_lengths = headers.get_all(CONTENT_LENGTH).iter().count();
+    if content_lengths > 1 {
+        return Err("duplicate_content_length");
+    }
+    let transfer_encodings = headers.get_all(TRANSFER_ENCODING).iter().count();
+    if transfer_encodings > 0 && content_lengths > 0 {
+        return Err("content_length_and_transfer_encoding");
+    }
+    if transfer_encodings > 1 {
+        return Err("multiple_transfer_encoding");
+    }
+    if transfer_encodings == 1 {
+        let value = headers
+            .get(TRANSFER_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .ok_or("malformed_transfer_encoding")?;
+        if !value.eq_ignore_ascii_case("chunked") {
+            return Err("unsupported_transfer_encoding");
+        }
+    }
+    Ok(())
+}
+
+fn header_block_bytes(headers: &HeaderMap) -> usize {
+    headers
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
+        .sum()
 }
 
 async fn proxy_handler(
@@ -555,10 +720,12 @@ async fn proxy_handler(
     request: Request<Body>,
 ) -> Response<Body> {
     if request.method() != Method::POST {
-        state.metrics.inc_outcome(Outcome::MethodNotAllowed);
-        return json_response(
+        return block(
+            &state,
             StatusCode::METHOD_NOT_ALLOWED,
-            &json!({"error": "q_sentinel_method_not_allowed"}),
+            Outcome::MethodNotAllowed,
+            "method_not_allowed",
+            &format!("method={}", request.method()),
         );
     }
 
@@ -573,27 +740,92 @@ async fn proxy_handler(
         );
     }
 
-    let body_limit = state.policy.max_body_bytes();
-    let (parts, body) = request.into_parts();
+    let header_bytes = header_block_bytes(request.headers());
+    if header_bytes > MAX_HEADER_BYTES {
+        return block(
+            &state,
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            Outcome::HeaderTooLarge,
+            "request_headers_rejected",
+            &format!("reason=size bytes={header_bytes} limit={MAX_HEADER_BYTES}"),
+        );
+    }
 
-    // Reject oversized stated bodies before reading the payload at all.
-    if let Some(length) = parts
-        .headers
-        .get(CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-    {
-        if length > body_limit as u64 {
+    if request.uri().authority().is_some() {
+        return block(
+            &state,
+            StatusCode::BAD_REQUEST,
+            Outcome::BadFraming,
+            "request_framing_rejected",
+            "reason=absolute_form_target",
+        );
+    }
+
+    if let Err(reason) = validate_request_framing(request.headers()) {
+        return block(
+            &state,
+            StatusCode::BAD_REQUEST,
+            Outcome::BadFraming,
+            "request_framing_rejected",
+            &format!("reason={reason}"),
+        );
+    }
+
+    let path = request.uri().path().to_string();
+    if !state.policy.is_path_allowed(&path) {
+        return block(
+            &state,
+            StatusCode::FORBIDDEN,
+            Outcome::PathNotAllowed,
+            "path_not_allowed",
+            &format!("path={path}"),
+        );
+    }
+
+    let _permit = match Arc::clone(&state.requests).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
             return block(
                 &state,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Outcome::BodyTooLarge,
-                "request_body_rejected",
-                &format!("reason=content_length limit={body_limit}"),
-            );
+                StatusCode::TOO_MANY_REQUESTS,
+                Outcome::ConcurrencyLimit,
+                "concurrency_limit",
+                "in_flight_requests",
+            )
+        }
+    };
+
+    let body_limit = state.policy.max_body_bytes();
+    if let Some(value) = request.headers().get(CONTENT_LENGTH) {
+        let length = value
+            .to_str()
+            .ok()
+            .and_then(|text| text.parse::<u64>().ok())
+            .ok_or("invalid_content_length");
+        match length {
+            Ok(length) if length > body_limit as u64 => {
+                return block(
+                    &state,
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    Outcome::BodyTooLarge,
+                    "request_body_rejected",
+                    &format!("reason=content_length limit={body_limit}"),
+                )
+            }
+            Ok(_) => {}
+            Err(reason) => {
+                return block(
+                    &state,
+                    StatusCode::BAD_REQUEST,
+                    Outcome::BadFraming,
+                    "request_framing_rejected",
+                    &format!("reason={reason}"),
+                )
+            }
         }
     }
 
+    let (parts, body) = request.into_parts();
     let body = match axum::body::to_bytes(body, body_limit).await {
         Ok(body) => body,
         Err(_) => {
@@ -608,14 +840,24 @@ async fn proxy_handler(
     };
 
     if state.policy.require_ml_dsa() {
-        if let Err(failure) = verify_envelope(&state, &parts.headers, &body) {
+        let verified = verify_envelope(
+            &state,
+            &parts.headers,
+            parts.method.as_str(),
+            parts.uri.path(),
+            parts.uri.query().unwrap_or(""),
+            body.clone(),
+        )
+        .await;
+        if let Err(failure) = verified {
             let (event, detail) = failure.audit_fields();
             failure.record(&state.metrics);
             return block(&state, failure.status(), failure.outcome(), event, &detail);
         }
     }
 
-    match tokio::time::timeout(UPSTREAM_TIMEOUT, forward(&state, &parts, body)).await {
+    let request_timeout = Duration::from_secs(state.policy.request_timeout_secs());
+    match tokio::time::timeout(request_timeout, forward(&state, &parts, body)).await {
         Ok(Ok(response)) => {
             state.metrics.inc_outcome(Outcome::Ok);
             response
@@ -630,6 +872,13 @@ async fn proxy_handler(
                 &format!("negotiated={negotiated}"),
             )
         }
+        Ok(Err(ForwardFailure::StreamCapacity)) => block(
+            &state,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Outcome::StreamCapacity,
+            "stream_capacity_exceeded",
+            "max_concurrent_streams",
+        ),
         Ok(Err(ForwardFailure::Transport(code))) => block(
             &state,
             StatusCode::BAD_GATEWAY,
@@ -642,7 +891,7 @@ async fn proxy_handler(
             StatusCode::BAD_GATEWAY,
             Outcome::UpstreamError,
             "upstream_error",
-            "timeout=30s",
+            &format!("reason=request_timeout secs={}", request_timeout.as_secs()),
         ),
     }
 }
@@ -650,6 +899,7 @@ async fn proxy_handler(
 enum EnvelopeFailure {
     MissingHeader(&'static str),
     MalformedHeader(&'static str),
+    UnsupportedVersion,
     StaleTimestamp {
         skew_secs: u64,
     },
@@ -668,6 +918,10 @@ impl EnvelopeFailure {
         match self {
             Self::MissingHeader(name) => ("envelope_headers_missing", format!("header={name}")),
             Self::MalformedHeader(name) => ("envelope_headers_malformed", format!("header={name}")),
+            Self::UnsupportedVersion => (
+                "envelope_version_unsupported",
+                format!("expected={}", crypto::ENVELOPE_VERSION),
+            ),
             Self::StaleTimestamp { skew_secs } => {
                 ("timestamp_out_of_window", format!("skew_secs={skew_secs}"))
             }
@@ -710,6 +964,7 @@ impl EnvelopeFailure {
         match self {
             Self::MissingHeader(_) => metrics.inc_sig(SigReason::MissingHeaders),
             Self::MalformedHeader(_) => metrics.inc_sig(SigReason::MalformedHeaders),
+            Self::UnsupportedVersion => metrics.inc_sig(SigReason::UnsupportedVersion),
             Self::StaleTimestamp { .. } => metrics.inc_sig(SigReason::StaleTimestamp),
             Self::RevokedKey(_) => metrics.inc_sig(SigReason::RevokedKey),
             Self::KeyNotAllowed(_) => metrics.inc_sig(SigReason::KeyNotAllowed),
@@ -720,30 +975,59 @@ impl EnvelopeFailure {
     }
 }
 
-fn header_value<'a>(
+/// Fetch exactly one value for a header. Duplicates are rejected rather than
+/// silently picking one: the signed envelope binds a single canonical value.
+fn single_header<'a>(
     headers: &'a HeaderMap,
     name: &'static str,
 ) -> Result<&'a str, EnvelopeFailure> {
-    headers
-        .get(name)
-        .ok_or(EnvelopeFailure::MissingHeader(name))?
+    let mut values = headers.get_all(name).iter();
+    let first = values.next().ok_or(EnvelopeFailure::MissingHeader(name))?;
+    if values.next().is_some() {
+        return Err(EnvelopeFailure::MalformedHeader(name));
+    }
+    first
         .to_str()
         .map_err(|_| EnvelopeFailure::MalformedHeader(name))
 }
 
-fn verify_envelope(
+fn parse_hex_header(
+    headers: &HeaderMap,
+    name: &'static str,
+    expected_len: usize,
+) -> Result<Vec<u8>, EnvelopeFailure> {
+    let raw = single_header(headers, name)?;
+    if raw.len() != expected_len {
+        return Err(EnvelopeFailure::MalformedHeader(name));
+    }
+    hex::decode(raw).map_err(|_| EnvelopeFailure::MalformedHeader(name))
+}
+
+async fn verify_envelope(
     state: &ProxyState,
     headers: &HeaderMap,
-    body: &[u8],
+    method: &str,
+    path: &str,
+    query: &str,
+    body: Bytes,
 ) -> Result<(), EnvelopeFailure> {
-    let public_key_hex = header_value(headers, crypto::PUBKEY_HEADER)?;
-    let signature_hex = header_value(headers, crypto::SIG_HEADER)?;
-    let timestamp_raw = header_value(headers, crypto::TIMESTAMP_HEADER)?;
-    let nonce_raw = header_value(headers, crypto::NONCE_HEADER)?;
+    let version = single_header(headers, crypto::VERSION_HEADER)?;
+    if version != crypto::ENVELOPE_VERSION {
+        return Err(EnvelopeFailure::UnsupportedVersion);
+    }
 
+    let timestamp_raw = single_header(headers, crypto::TIMESTAMP_HEADER)?;
     let timestamp: u64 = timestamp_raw
         .parse()
         .map_err(|_| EnvelopeFailure::MalformedHeader(crypto::TIMESTAMP_HEADER))?;
+    if timestamp_raw != timestamp.to_string() {
+        return Err(EnvelopeFailure::MalformedHeader(crypto::TIMESTAMP_HEADER));
+    }
+
+    let nonce_raw = single_header(headers, crypto::NONCE_HEADER)?;
+    if nonce_raw.len() != crypto::NONCE_HEX_LEN {
+        return Err(EnvelopeFailure::MalformedHeader(crypto::NONCE_HEADER));
+    }
     let nonce_bytes = hex::decode(nonce_raw)
         .map_err(|_| EnvelopeFailure::MalformedHeader(crypto::NONCE_HEADER))?;
     let nonce: [u8; crypto::NONCE_LEN] = nonce_bytes
@@ -751,18 +1035,26 @@ fn verify_envelope(
         .try_into()
         .map_err(|_| EnvelopeFailure::MalformedHeader(crypto::NONCE_HEADER))?;
     let nonce_canonical = hex::encode(nonce);
-
-    let now = crypto::unix_now();
-    if !state.guard.timestamp_is_fresh(timestamp, now) {
-        return Err(EnvelopeFailure::StaleTimestamp {
-            skew_secs: now.abs_diff(timestamp),
-        });
+    if nonce_raw != nonce_canonical {
+        // Only the lowercase canonical form is accepted on the wire.
+        return Err(EnvelopeFailure::MalformedHeader(crypto::NONCE_HEADER));
     }
 
-    let public_key = hex::decode(public_key_hex)
-        .map_err(|_| EnvelopeFailure::MalformedHeader(crypto::PUBKEY_HEADER))?;
-    let signature = hex::decode(signature_hex)
-        .map_err(|_| EnvelopeFailure::MalformedHeader(crypto::SIG_HEADER))?;
+    let content_type = single_header(headers, "content-type")?;
+    if content_type.is_empty() || content_type.len() > crypto::MAX_CONTENT_TYPE_LEN {
+        return Err(EnvelopeFailure::MalformedHeader("content-type"));
+    }
+
+    let public_key = parse_hex_header(
+        headers,
+        crypto::PUBKEY_HEADER,
+        crypto::ML_DSA_65_VERIFYING_KEY_HEX_LEN,
+    )?;
+    let signature = parse_hex_header(
+        headers,
+        crypto::SIG_HEADER,
+        crypto::ML_DSA_65_SIGNATURE_HEX_LEN,
+    )?;
 
     let fingerprint = crypto::fingerprint(&public_key);
     if state.policy.is_revoked(&fingerprint) {
@@ -772,9 +1064,39 @@ fn verify_envelope(
         return Err(EnvelopeFailure::KeyNotAllowed(fingerprint));
     }
 
-    crypto::verify_signature(&public_key, timestamp, &nonce_canonical, body, &signature)
-        .map_err(|_| EnvelopeFailure::InvalidSignature)?;
+    let now = crypto::unix_now();
+    if !state.guard.timestamp_is_fresh(timestamp, now) {
+        return Err(EnvelopeFailure::StaleTimestamp {
+            skew_secs: now.abs_diff(timestamp),
+        });
+    }
 
+    // Verification is CPU-bound; run it on the blocking pool so a burst of
+    // signed requests cannot stall the async reactor. Concurrency is already
+    // bounded by the request semaphore.
+    let method_owned = method.to_owned();
+    let path_owned = path.to_owned();
+    let query_owned = query.to_owned();
+    let content_type_owned = content_type.to_owned();
+    let verified = tokio::task::spawn_blocking(move || {
+        let context = EnvelopeContext {
+            method: &method_owned,
+            path: &path_owned,
+            query: &query_owned,
+            content_type: &content_type_owned,
+            timestamp,
+            nonce: &nonce_canonical,
+            body: &body,
+        };
+        crypto::verify_signature(&public_key, &context, &signature)
+    })
+    .await
+    .map_err(|_| EnvelopeFailure::InvalidSignature)?;
+    verified.map_err(|_| EnvelopeFailure::InvalidSignature)?;
+
+    // Persist before accept: record_nonce returns only after the WAL append has
+    // been synced (when a state path is configured). On any error nothing is
+    // inserted and the request fails closed.
     state
         .guard
         .record_nonce(nonce, now)
@@ -798,13 +1120,39 @@ fn verify_envelope(
 }
 
 enum ForwardFailure {
-    Downgrade { negotiated: String },
+    Downgrade {
+        negotiated: String,
+    },
+    /// The response is a stream but the global stream ceiling is already in
+    /// use. The upstream response is dropped without being relayed.
+    StreamCapacity,
     Transport(String),
 }
 
+fn connection_nominated(headers: &HeaderMap) -> Vec<String> {
+    let mut names = Vec::new();
+    for value in headers.get_all(CONNECTION).iter() {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for token in value.split(',') {
+            let token = token.trim().to_ascii_lowercase();
+            if !token.is_empty() {
+                names.push(token);
+            }
+        }
+    }
+    names
+}
+
+fn is_stripped_header(name: &HeaderName, nominated: &[String]) -> bool {
+    is_hop_by_hop(name) || nominated.iter().any(|token| token == name.as_str())
+}
+
 async fn connect_upstream(state: &ProxyState) -> Result<TcpStream, ForwardFailure> {
+    let timeout = Duration::from_secs(state.policy.connect_timeout_secs());
     for addr in &state.upstream.addrs {
-        match tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(addr)).await {
+        match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => return Ok(stream),
             Ok(Err(error)) => {
                 eprintln!("q-sentinel: upstream connect to {addr} failed: {error}");
@@ -887,6 +1235,7 @@ fn build_upstream_request(
         .parse()
         .map_err(|_| ForwardFailure::Transport("invalid_upstream_uri".to_string()))?;
 
+    let nominated = connection_nominated(&parts.headers);
     let mut builder = Request::builder().method(Method::POST).uri(uri);
     {
         let outbound = builder
@@ -895,12 +1244,12 @@ fn build_upstream_request(
         for (name, value) in parts.headers.iter() {
             if name == HOST
                 || name == CONTENT_LENGTH
-                || is_hop_by_hop(name)
+                || is_stripped_header(name, &nominated)
                 || is_override_header(name.as_str())
             {
                 continue;
             }
-            outbound.insert(name, value.clone());
+            outbound.append(name, value.clone());
         }
         outbound.insert(
             HOST,
@@ -928,23 +1277,15 @@ async fn forward(
     let (response, conn) = match conn.sender.send_request(request).await {
         Ok(response) => (response, conn),
         Err(error) => {
-            eprintln!("q-sentinel: upstream request failed on pooled connection: {error}");
-            if !reused {
-                return Err(ForwardFailure::Transport(
-                    "upstream_request_failed".to_string(),
-                ));
-            }
-            // A peer may close an idle pooled socket between our readiness
-            // check and the write. One retry on a freshly verified connection
-            // removes that race without retrying a fresh-connection failure.
-            drop(conn);
-            let mut fresh = establish(state).await?;
-            let retry = build_upstream_request(state, parts, &body)?;
-            let response = fresh.sender.send_request(retry).await.map_err(|error| {
-                eprintln!("q-sentinel: upstream retry on fresh connection failed: {error}");
-                ForwardFailure::Transport("upstream_retry_failed".to_string())
-            })?;
-            (response, fresh)
+            // Never retry. A send failure does not prove the upstream failed to
+            // process the request: bytes may have reached it and only the
+            // response path broke. Retrying could execute a JSON-RPC side
+            // effect twice, so execution is reported as ambiguous instead.
+            eprintln!(
+                "q-sentinel: upstream send failed (reused={reused}); \
+                 execution is ambiguous and will not be retried: {error}"
+            );
+            return Err(ForwardFailure::Transport("send_ambiguous".to_string()));
         }
     };
 
@@ -953,16 +1294,21 @@ async fn forward(
     let upstream_body = response.into_body();
 
     if is_streaming_response(&upstream_headers) {
+        let permit = match Arc::clone(&state.streams).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => return Err(ForwardFailure::StreamCapacity),
+        };
         return Ok(streaming_response(
             state,
             status,
             upstream_headers,
             upstream_body,
             conn,
+            permit,
         ));
     }
 
-    let collected = collect_capped(upstream_body, state.policy.max_body_bytes()).await?;
+    let collected = collect_capped(state, upstream_body).await?;
     state.pool.release(conn);
 
     let mut outbound = Response::builder().status(status);
@@ -986,44 +1332,85 @@ fn is_streaming_response(headers: &HeaderMap) -> bool {
     event_stream || chunked
 }
 
+fn audit_stream_abort(audit: &AuditLog, metrics: &Metrics, reason: StreamAbort, detail: &str) {
+    metrics.inc_stream_abort(reason);
+    let event_detail = format!("reason={} {detail}", STREAM_ABORT_REASONS[reason as usize]);
+    if let Err(error) = audit.record("stream_aborted", &event_detail) {
+        eprintln!("q-sentinel: audit write failed: {error}");
+        metrics.inc_audit_failure();
+    }
+}
+
 fn streaming_response(
     state: &ProxyState,
     status: StatusCode,
     headers: HeaderMap,
     upstream_body: hyper::body::Incoming,
     conn: PooledConn,
+    permit: OwnedSemaphorePermit,
 ) -> Response<Body> {
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(STREAM_CHANNEL_CAPACITY);
     let audit = Arc::clone(&state.audit);
+    let metrics = Arc::clone(&state.metrics);
     let limit = state.policy.max_stream_bytes();
     let chunk_timeout = Duration::from_secs(state.policy.stream_chunk_timeout_secs());
+    let max_duration = Duration::from_secs(state.policy.max_stream_duration_secs());
 
     tokio::spawn(async move {
-        // Hold the connection for the lifetime of the stream. It is never
-        // returned to the pool: a partially consumed response cannot be reused.
+        // Hold the connection and the stream permit for the lifetime of the
+        // relay. The connection is never returned to the pool: a partially
+        // consumed response cannot be reused.
         let _conn = conn;
+        let _permit = permit;
         let mut upstream_body = upstream_body;
         let mut relayed = 0usize;
+        let started = Instant::now();
 
         loop {
-            match tokio::time::timeout(chunk_timeout, upstream_body.frame()).await {
+            let elapsed = started.elapsed();
+            if elapsed >= max_duration {
+                audit_stream_abort(
+                    &audit,
+                    &metrics,
+                    StreamAbort::DurationCap,
+                    &format!("limit_secs={}", max_duration.as_secs()),
+                );
+                break;
+            }
+            let remaining = max_duration.saturating_sub(elapsed);
+            let capped_by_lifetime = remaining <= chunk_timeout;
+            let wait = if capped_by_lifetime {
+                remaining
+            } else {
+                chunk_timeout
+            };
+
+            match tokio::time::timeout(wait, upstream_body.frame()).await {
                 Err(_) => {
-                    record_audit(
-                        &audit,
-                        "stream_aborted",
-                        &format!(
-                            "reason=chunk_timeout timeout_secs={}",
-                            chunk_timeout.as_secs()
-                        ),
-                    );
+                    if capped_by_lifetime {
+                        audit_stream_abort(
+                            &audit,
+                            &metrics,
+                            StreamAbort::DurationCap,
+                            &format!("limit_secs={}", max_duration.as_secs()),
+                        );
+                    } else {
+                        audit_stream_abort(
+                            &audit,
+                            &metrics,
+                            StreamAbort::ChunkTimeout,
+                            &format!("timeout_secs={}", chunk_timeout.as_secs()),
+                        );
+                    }
                     break;
                 }
                 Ok(None) => break,
                 Ok(Some(Err(error))) => {
-                    record_audit(
+                    audit_stream_abort(
                         &audit,
-                        "stream_aborted",
-                        &format!("reason=read_error detail={error}"),
+                        &metrics,
+                        StreamAbort::ReadError,
+                        &format!("detail={error}"),
                     );
                     break;
                 }
@@ -1033,16 +1420,34 @@ fn streaming_response(
                     };
                     relayed = relayed.saturating_add(data.len());
                     if relayed > limit {
-                        record_audit(
+                        audit_stream_abort(
                             &audit,
-                            "stream_aborted",
-                            &format!("reason=byte_cap limit={limit}"),
+                            &metrics,
+                            StreamAbort::ByteCap,
+                            &format!("limit={limit}"),
                         );
                         break;
                     }
-                    if tx.send(Ok(data.clone())).await.is_err() {
-                        // Client disconnected; stop reading upstream.
-                        break;
+                    match tokio::time::timeout(chunk_timeout, tx.send(Ok(data.clone()))).await {
+                        Err(_) => {
+                            audit_stream_abort(
+                                &audit,
+                                &metrics,
+                                StreamAbort::ClientSendTimeout,
+                                &format!("timeout_secs={}", chunk_timeout.as_secs()),
+                            );
+                            break;
+                        }
+                        Ok(Err(_)) => {
+                            audit_stream_abort(
+                                &audit,
+                                &metrics,
+                                StreamAbort::ClientCancelled,
+                                "downstream_closed",
+                            );
+                            break;
+                        }
+                        Ok(Ok(())) => {}
                     }
                 }
             }
@@ -1059,9 +1464,11 @@ fn streaming_response(
 }
 
 async fn collect_capped(
+    state: &ProxyState,
     mut body: hyper::body::Incoming,
-    limit: usize,
 ) -> Result<Bytes, ForwardFailure> {
+    let limit = state.policy.max_body_bytes();
+    let frame_timeout = Duration::from_secs(state.policy.stream_chunk_timeout_secs());
     if HttpBody::size_hint(&body)
         .upper()
         .is_some_and(|upper| upper > limit as u64)
@@ -1070,36 +1477,44 @@ async fn collect_capped(
     }
 
     let mut collected = Vec::new();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|error| {
-            eprintln!("q-sentinel: upstream response read failed: {error}");
-            ForwardFailure::Transport("response_read_failed".to_string())
-        })?;
-        if let Some(data) = frame.data_ref() {
-            if collected.len().saturating_add(data.len()) > limit {
-                return Err(ForwardFailure::Transport("response_too_large".to_string()));
+    loop {
+        match tokio::time::timeout(frame_timeout, body.frame()).await {
+            Err(_) => {
+                return Err(ForwardFailure::Transport(
+                    "response_read_timeout".to_string(),
+                ))
             }
-            collected.extend_from_slice(data);
+            Ok(None) => break,
+            Ok(Some(Err(error))) => {
+                eprintln!("q-sentinel: upstream response read failed: {error}");
+                return Err(ForwardFailure::Transport(
+                    "response_read_failed".to_string(),
+                ));
+            }
+            Ok(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    if collected.len().saturating_add(data.len()) > limit {
+                        return Err(ForwardFailure::Transport("response_too_large".to_string()));
+                    }
+                    collected.extend_from_slice(data);
+                }
+            }
         }
     }
     Ok(Bytes::from(collected))
 }
 
 fn copy_response_headers(out_headers: &mut HeaderMap, upstream_headers: &HeaderMap) {
+    let nominated = connection_nominated(upstream_headers);
     for (name, value) in upstream_headers.iter() {
-        if is_hop_by_hop(name) || name == CONTENT_LENGTH {
+        if name == CONTENT_LENGTH || is_stripped_header(name, &nominated) {
             continue;
         }
-        out_headers.insert(name, value.clone());
+        // append, not insert: repeated headers such as Set-Cookie must survive.
+        out_headers.append(name, value.clone());
     }
     if !out_headers.contains_key(CONTENT_TYPE) {
         out_headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    }
-}
-
-fn record_audit(audit: &AuditLog, event: &str, detail: &str) {
-    if let Err(error) = audit.record(event, detail) {
-        eprintln!("q-sentinel: audit write failed: {error}");
     }
 }
 
@@ -1125,15 +1540,26 @@ fn block(
     detail: &str,
 ) -> Response<Body> {
     state.metrics.inc_outcome(outcome);
-    record_audit(&state.audit, event, detail);
-    json_response(
-        status,
-        &json!({
-            "error": "q_sentinel_blocked",
-            "event": event,
-            "detail": detail,
-        }),
-    )
+    let payload = json!({
+        "error": "q_sentinel_blocked",
+        "event": event,
+        "detail": detail,
+    });
+    match state.audit.record(event, detail) {
+        Ok(()) => json_response(status, &payload),
+        Err(error) => {
+            eprintln!("q-sentinel: audit write failed: {error}");
+            state.metrics.inc_audit_failure();
+            if state.policy.audit_fail_closed() {
+                json_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    &json!({"error": "q_sentinel_audit_failure"}),
+                )
+            } else {
+                json_response(status, &payload)
+            }
+        }
+    }
 }
 
 fn json_response(status: StatusCode, value: &serde_json::Value) -> Response<Body> {
@@ -1190,6 +1616,100 @@ mod tests {
     }
 
     #[test]
+    fn remote_listen_requires_explicit_opt_in() {
+        let loopback: SocketAddr = "127.0.0.1:8443".parse().unwrap();
+        let wildcard: SocketAddr = "0.0.0.0:8443".parse().unwrap();
+        assert!(validate_listen(loopback, false).is_ok());
+        assert!(validate_listen(wildcard, false).is_err());
+        assert!(validate_listen(wildcard, true).is_ok());
+    }
+
+    #[test]
+    fn framing_validator_rejects_smuggling_shapes() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_LENGTH, HeaderValue::from_static("5"));
+        headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        assert_eq!(
+            validate_request_framing(&headers),
+            Err("content_length_and_transfer_encoding")
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.append(CONTENT_LENGTH, HeaderValue::from_static("5"));
+        headers.append(CONTENT_LENGTH, HeaderValue::from_static("6"));
+        assert_eq!(
+            validate_request_framing(&headers),
+            Err("duplicate_content_length")
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("gzip"));
+        assert_eq!(
+            validate_request_framing(&headers),
+            Err("unsupported_transfer_encoding")
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+        assert!(validate_request_framing(&headers).is_ok());
+    }
+
+    #[test]
+    fn connection_nominated_headers_are_stripped() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONNECTION,
+            HeaderValue::from_static("X-Remove-Me, keep-alive"),
+        );
+        headers.append(
+            HeaderName::from_static("x-remove-me"),
+            HeaderValue::from_static("1"),
+        );
+        let nominated = connection_nominated(&headers);
+        assert!(nominated.contains(&"x-remove-me".to_string()));
+        assert!(is_stripped_header(
+            &HeaderName::from_static("x-remove-me"),
+            &nominated
+        ));
+        assert!(!is_stripped_header(
+            &HeaderName::from_static("x-keep-me"),
+            &nominated
+        ));
+    }
+
+    #[test]
+    fn duplicate_set_cookie_survives_response_copy() {
+        let mut upstream = HeaderMap::new();
+        upstream.append(
+            HeaderName::from_static("set-cookie"),
+            HeaderValue::from_static("a=1; Path=/"),
+        );
+        upstream.append(
+            HeaderName::from_static("set-cookie"),
+            HeaderValue::from_static("b=2; Path=/"),
+        );
+        let mut out = HeaderMap::new();
+        copy_response_headers(&mut out, &upstream);
+        assert_eq!(out.get_all("set-cookie").iter().count(), 2);
+    }
+
+    #[test]
+    fn nominated_hop_by_hop_response_headers_are_dropped() {
+        let mut upstream = HeaderMap::new();
+        upstream.insert(CONNECTION, HeaderValue::from_static("x-secret-hop"));
+        upstream.append(
+            HeaderName::from_static("x-secret-hop"),
+            HeaderValue::from_static("drop"),
+        );
+        upstream.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let mut out = HeaderMap::new();
+        copy_response_headers(&mut out, &upstream);
+        assert!(out.get("x-secret-hop").is_none());
+        assert!(out.get("connection").is_none());
+        assert_eq!(out.get(CONTENT_TYPE).unwrap(), "application/json");
+    }
+
+    #[test]
     fn metrics_render_is_deterministic_and_complete() {
         let metrics = Metrics::default();
         metrics.inc_outcome(Outcome::Ok);
@@ -1198,19 +1718,29 @@ mod tests {
         metrics.inc_downgrade();
         metrics.inc_sig(SigReason::InvalidSignature);
         metrics.inc_replay_error(ReplayReason::CacheExhausted);
+        metrics.inc_stream_abort(StreamAbort::ByteCap);
+        metrics.inc_audit_failure();
         let first = metrics.render();
         let second = metrics.render();
         assert_eq!(first, second);
         for line in [
             "qsentinel_requests_total{outcome=\"ok\"} 1",
             "qsentinel_requests_total{outcome=\"replay\"} 0",
+            "qsentinel_requests_total{outcome=\"path_not_allowed\"} 0",
+            "qsentinel_requests_total{outcome=\"bad_framing\"} 0",
+            "qsentinel_requests_total{outcome=\"concurrency_limit\"} 0",
+            "qsentinel_requests_total{outcome=\"stream_capacity\"} 0",
             "qsentinel_downgrade_blocks_total{reason=\"negotiated_group\"} 1",
             "qsentinel_sig_failures_total{reason=\"invalid_signature\"} 1",
             "qsentinel_sig_failures_total{reason=\"key_not_allowed\"} 0",
+            "qsentinel_sig_failures_total{reason=\"unsupported_version\"} 0",
             "qsentinel_replay_blocks_total 1",
             "qsentinel_replay_errors_total{reason=\"cache_exhausted\"} 1",
             "qsentinel_replay_errors_total{reason=\"persistence\"} 0",
             "qsentinel_replay_errors_total{reason=\"poisoned\"} 0",
+            "qsentinel_stream_aborted_total{reason=\"byte_cap\"} 1",
+            "qsentinel_stream_aborted_total{reason=\"client_cancelled\"} 0",
+            "qsentinel_audit_failures_total 1",
             "qsentinel_upstream_pool_reused_total 1",
         ] {
             assert!(first.contains(line), "missing metrics line: {line}");

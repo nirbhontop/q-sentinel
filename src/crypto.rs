@@ -1,25 +1,34 @@
 //! FIPS 204 envelope authentication and replay protection.
 //!
-//! Every signed request binds one message:
+//! Envelope format v2 binds the complete canonical request, not just the body:
 //!
 //! ```text
-//! "q-sentinel-envelope-v1\n"
-//! || decimal(timestamp) || "\n"
-//! || lowercase-hex(nonce) || "\n"
-//! || SHA3-256(body)
+//! "q-sentinel-envelope-v2\n"
+//! || u32_be(len(method))        || method        (uppercase ASCII)
+//! || u32_be(len(path))          || path          (exact request path)
+//! || u32_be(len(query))         || query         (exact query, no '?')
+//! || u32_be(len(content_type))  || content_type  (exact header value)
+//! || u32_be(len(timestamp))     || decimal(timestamp)
+//! || u32_be(len(nonce))         || lowercase-hex(nonce)
+//! || u32_be(32)                 || SHA3-256(body)
 //! ```
 //!
-//! `timestamp` and `nonce` are the values from the matching
-//! `X-QSentinel-Timestamp` and `X-QSentinel-Nonce` headers. ML-DSA-65 hides
-//! nothing in verification (public key and signature are public), so
-//! verification is delegated to the audited primitive and revocation side
-//! checks use constant-time comparison.
+//! Length prefixes make every field boundary unambiguous. Version 1 (which
+//! signed only timestamp, nonce, and body) is rejected: it allowed method,
+//! path, query, and content-type substitution after signing. Requests carry
+//! `X-QSentinel-Version: 2` so the format is explicit on the wire.
+//!
+//! ML-DSA-65 hides nothing in verification (public key and signature are
+//! public), so verification is delegated to the FIPS 204 implementation and
+//! revocation side checks use constant-time comparison.
 
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fs2::FileExt;
 use ml_dsa::{
     EncodedSignature, EncodedVerifyingKey, Generate, Keypair, MlDsa65, Signature as MlDsaSignature,
     Signer, SigningKey, Verifier, VerifyingKey,
@@ -29,6 +38,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use thiserror::Error;
+use zeroize::Zeroize;
 
 /// Header carrying the hex-encoded detached ML-DSA-65 signature.
 pub const SIG_HEADER: &str = "x-qsentinel-sig";
@@ -38,13 +48,25 @@ pub const PUBKEY_HEADER: &str = "x-qsentinel-pubkey";
 pub const TIMESTAMP_HEADER: &str = "x-qsentinel-timestamp";
 /// Header carrying the hex-encoded 16-byte nonce bound into the signature.
 pub const NONCE_HEADER: &str = "x-qsentinel-nonce";
+/// Header carrying the envelope format version. Only `2` is accepted.
+pub const VERSION_HEADER: &str = "x-qsentinel-version";
 
+pub const ENVELOPE_VERSION: &str = "2";
 pub const ML_DSA_65_SEED_LEN: usize = 32;
 pub const ML_DSA_65_VERIFYING_KEY_LEN: usize = 1952;
 pub const ML_DSA_65_SIGNATURE_LEN: usize = 3309;
+pub const ML_DSA_65_SIGNATURE_HEX_LEN: usize = ML_DSA_65_SIGNATURE_LEN * 2;
+pub const ML_DSA_65_VERIFYING_KEY_HEX_LEN: usize = ML_DSA_65_VERIFYING_KEY_LEN * 2;
 pub const NONCE_LEN: usize = 16;
+pub const NONCE_HEX_LEN: usize = NONCE_LEN * 2;
 
-const DOMAIN: &[u8] = b"q-sentinel-envelope-v1\n";
+/// Bounds applied to every canonical field before allocation.
+pub const MAX_METHOD_LEN: usize = 16;
+pub const MAX_PATH_LEN: usize = 2048;
+pub const MAX_QUERY_LEN: usize = 4096;
+pub const MAX_CONTENT_TYPE_LEN: usize = 256;
+
+const DOMAIN: &[u8] = b"q-sentinel-envelope-v2\n";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CryptoError {
@@ -58,14 +80,35 @@ pub enum CryptoError {
     SignatureEncoding,
     #[error("ML-DSA-65 signature verification failed")]
     InvalidSignature,
+    #[error("malformed envelope field: {0}")]
+    MalformedField(&'static str),
+}
+
+/// One canonical request. `path` and `query` are the exact components of the
+/// request target; `content_type` is the exact single `Content-Type` header
+/// value. Signer and verifier MUST populate these from the same representation.
+#[derive(Debug, Clone, Copy)]
+pub struct EnvelopeContext<'a> {
+    pub method: &'a str,
+    pub path: &'a str,
+    pub query: &'a str,
+    pub content_type: &'a str,
+    pub timestamp: u64,
+    pub nonce: &'a str,
+    pub body: &'a [u8],
 }
 
 /// A generated ML-DSA-65 keypair. The seed is the only secret; the verifying
 /// key is stored encoded exactly as it travels in the header.
-#[derive(Clone)]
 pub struct EnvelopeKeypair {
     seed: [u8; ML_DSA_65_SEED_LEN],
     verifying_key: Vec<u8>,
+}
+
+impl Drop for EnvelopeKeypair {
+    fn drop(&mut self) {
+        self.seed.zeroize();
+    }
 }
 
 impl EnvelopeKeypair {
@@ -106,27 +149,19 @@ impl EnvelopeKeypair {
         fingerprint(&self.verifying_key)
     }
 
-    /// Sign one envelope message. The caller supplies the timestamp and nonce
-    /// that will travel in the headers.
-    pub fn sign(
-        &self,
-        timestamp: u64,
-        nonce_hex: &str,
-        body: &[u8],
-    ) -> Result<Vec<u8>, CryptoError> {
+    /// Sign one canonical request envelope.
+    pub fn sign(&self, context: &EnvelopeContext<'_>) -> Result<Vec<u8>, CryptoError> {
         let signing_key = SigningKey::<MlDsa65>::from_seed((&self.seed).into());
-        let message = envelope_message(timestamp, nonce_hex, body);
+        let message = envelope_message(context)?;
         Ok(signing_key.sign(&message).encode().to_vec())
     }
 
     pub fn verify(
         &self,
-        timestamp: u64,
-        nonce_hex: &str,
-        body: &[u8],
+        context: &EnvelopeContext<'_>,
         signature: &[u8],
     ) -> Result<(), CryptoError> {
-        verify_signature(&self.verifying_key, timestamp, nonce_hex, body, signature)
+        verify_signature(&self.verifying_key, context, signature)
     }
 }
 
@@ -141,27 +176,103 @@ pub fn body_digest(body: &[u8]) -> [u8; 32] {
     Sha3_256::digest(body).into()
 }
 
-/// Canonical signed message for one envelope. The nonce is lowercased first so
-/// `X-QSentinel-Nonce` casing can never split one nonce into two signed forms.
-pub fn envelope_message(timestamp: u64, nonce_hex: &str, body: &[u8]) -> Vec<u8> {
-    let digest = body_digest(body);
-    let nonce_hex = nonce_hex.to_ascii_lowercase();
-    let mut message = Vec::with_capacity(DOMAIN.len() + 20 + nonce_hex.len() + 32);
-    message.extend_from_slice(DOMAIN);
-    message.extend_from_slice(timestamp.to_string().as_bytes());
-    message.push(b'\n');
-    message.extend_from_slice(nonce_hex.as_bytes());
-    message.push(b'\n');
-    message.extend_from_slice(&digest);
-    message
+fn push_field(message: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    message.extend_from_slice(&len.to_be_bytes());
+    message.extend_from_slice(bytes);
 }
 
-/// Verify a detached ML-DSA-65 signature over the canonical envelope message.
+fn canonical_method(method: &str) -> Result<String, CryptoError> {
+    if method.is_empty() || method.len() > MAX_METHOD_LEN {
+        return Err(CryptoError::MalformedField("method length"));
+    }
+    let upper = method.to_ascii_uppercase();
+    if !upper.bytes().all(|byte| byte.is_ascii_uppercase()) {
+        return Err(CryptoError::MalformedField("method characters"));
+    }
+    Ok(upper)
+}
+
+fn canonical_path(path: &str) -> Result<&str, CryptoError> {
+    if !path.starts_with('/') || path.len() > MAX_PATH_LEN {
+        return Err(CryptoError::MalformedField("path"));
+    }
+    if path.contains(['?', '#']) || path.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(CryptoError::MalformedField("path characters"));
+    }
+    Ok(path)
+}
+
+fn canonical_query(query: &str) -> Result<&str, CryptoError> {
+    if query.len() > MAX_QUERY_LEN || query.starts_with('?') || query.contains('#') {
+        return Err(CryptoError::MalformedField("query"));
+    }
+    if query.bytes().any(|byte| byte.is_ascii_control()) {
+        return Err(CryptoError::MalformedField("query characters"));
+    }
+    Ok(query)
+}
+
+fn canonical_content_type(content_type: &str) -> Result<&str, CryptoError> {
+    if content_type.is_empty() || content_type.len() > MAX_CONTENT_TYPE_LEN {
+        return Err(CryptoError::MalformedField("content-type length"));
+    }
+    if content_type
+        .bytes()
+        .any(|byte| byte.is_ascii_control() || !byte.is_ascii())
+    {
+        return Err(CryptoError::MalformedField("content-type characters"));
+    }
+    Ok(content_type)
+}
+
+fn canonical_nonce(nonce_hex: &str) -> Result<String, CryptoError> {
+    if nonce_hex.len() != NONCE_HEX_LEN {
+        return Err(CryptoError::MalformedField("nonce length"));
+    }
+    let bytes = hex::decode(nonce_hex).map_err(|_| CryptoError::MalformedField("nonce hex"))?;
+    if bytes.len() != NONCE_LEN {
+        return Err(CryptoError::MalformedField("nonce length"));
+    }
+    Ok(hex::encode(bytes))
+}
+
+/// Build the canonical signed message for envelope v2.
+pub fn envelope_message(context: &EnvelopeContext<'_>) -> Result<Vec<u8>, CryptoError> {
+    let method = canonical_method(context.method)?;
+    let path = canonical_path(context.path)?;
+    let query = canonical_query(context.query)?;
+    let content_type = canonical_content_type(context.content_type)?;
+    let nonce = canonical_nonce(context.nonce)?;
+    let timestamp = context.timestamp.to_string();
+    let digest = body_digest(context.body);
+
+    let mut message = Vec::with_capacity(
+        DOMAIN.len()
+            + 7 * 4
+            + method.len()
+            + path.len()
+            + query.len()
+            + content_type.len()
+            + timestamp.len()
+            + nonce.len()
+            + digest.len(),
+    );
+    message.extend_from_slice(DOMAIN);
+    push_field(&mut message, method.as_bytes());
+    push_field(&mut message, path.as_bytes());
+    push_field(&mut message, query.as_bytes());
+    push_field(&mut message, content_type.as_bytes());
+    push_field(&mut message, timestamp.as_bytes());
+    push_field(&mut message, nonce.as_bytes());
+    push_field(&mut message, &digest);
+    Ok(message)
+}
+
+/// Verify a detached ML-DSA-65 signature over the canonical v2 envelope.
 pub fn verify_signature(
     public_key: &[u8],
-    timestamp: u64,
-    nonce_hex: &str,
-    body: &[u8],
+    context: &EnvelopeContext<'_>,
     signature: &[u8],
 ) -> Result<(), CryptoError> {
     let encoded_key = EncodedVerifyingKey::<MlDsa65>::try_from(public_key)
@@ -173,7 +284,7 @@ pub fn verify_signature(
     let signature = MlDsaSignature::<MlDsa65>::decode(&encoded_signature)
         .ok_or(CryptoError::SignatureEncoding)?;
 
-    let message = envelope_message(timestamp, nonce_hex, body);
+    let message = envelope_message(context)?;
     verifying_key
         .verify(&message, &signature)
         .map_err(|_| CryptoError::InvalidSignature)
@@ -222,9 +333,12 @@ struct PersistedNonce {
 const PRUNE_INTERVAL: usize = 256;
 
 struct Wal {
-    path: std::path::PathBuf,
+    path: PathBuf,
     file: std::fs::File,
     lines: usize,
+    /// Held for the lifetime of the guard. A second process cannot open the
+    /// same replay state; cross-process nonce races are impossible.
+    _lock: std::fs::File,
 }
 
 struct ReplayState {
@@ -241,10 +355,11 @@ struct ReplayState {
 /// `window` more seconds after now.
 ///
 /// The in-memory map never exceeds `max_entries`; a flood is rejected with
-/// `CacheExhausted` instead of silently evicting live replay evidence. When a
-/// state path is configured, every accepted nonce is appended to a JSONL WAL
-/// and flushed, the WAL is compacted atomically on startup and whenever it
-/// grows past twice the capacity, and expired records are pruned at load.
+/// `CacheExhausted` instead of silently evicting live replay evidence. With a
+/// state path, the guard takes an exclusive lock file for the process lifetime,
+/// appends and fsyncs each accepted nonce before it is treated as accepted, and
+/// rejects malformed complete records. An incomplete trailing record (crash
+/// during append) is truncated because it was never acknowledged.
 pub struct ReplayGuard {
     window_secs: u64,
     max_entries: usize,
@@ -269,7 +384,7 @@ impl ReplayGuard {
     pub fn open(
         window_secs: u64,
         max_entries: usize,
-        state_path: Option<&std::path::Path>,
+        state_path: Option<&Path>,
     ) -> Result<Self, ReplayError> {
         let window_secs = window_secs.max(1);
         let max_entries = max_entries.max(1);
@@ -282,13 +397,18 @@ impl ReplayGuard {
                     std::fs::create_dir_all(parent)?;
                 }
             }
+            let lock = acquire_state_lock(path)?;
+            drop_incomplete_trailing_record(path)?;
             let now = unix_now();
             if path.exists() {
                 let file = std::fs::File::open(path)?;
                 for (index, line) in std::io::BufReader::new(file).lines().enumerate() {
                     let line = line?;
                     if line.trim().is_empty() {
-                        continue;
+                        return Err(ReplayError::Persistence(format!(
+                            "blank line in replay state at line {}",
+                            index + 1
+                        )));
                     }
                     let record: PersistedNonce = serde_json::from_str(&line).map_err(|error| {
                         ReplayError::Persistence(format!(
@@ -332,6 +452,7 @@ impl ReplayGuard {
                 path: path.to_path_buf(),
                 file,
                 lines: seen.len(),
+                _lock: lock,
             });
         }
 
@@ -355,10 +476,9 @@ impl ReplayGuard {
         now.abs_diff(timestamp) <= self.window_secs
     }
 
-    /// Record a nonce after the signature has been verified. Duplicates and
-    /// overflow are rejected. Expired records are swept lazily, every
-    /// `PRUNE_INTERVAL` accepted nonces and whenever the map is full, so the
-    /// hot path does not pay an O(N) scan on every request.
+    /// Record a nonce after signature verification. The nonce is persisted and
+    /// fsynced before it becomes accepted in memory; on a persistence error the
+    /// request fails closed and nothing is inserted.
     pub fn record_nonce(&self, nonce: [u8; NONCE_LEN], now: u64) -> Result<(), ReplayError> {
         let mut state = self.state.lock().map_err(|_| ReplayError::Poisoned)?;
 
@@ -373,10 +493,8 @@ impl ReplayGuard {
             return Err(ReplayError::CacheExhausted);
         }
         let expires_at = now.saturating_add(self.window_secs.saturating_mul(2));
-        state.seen.insert(nonce, expires_at);
-        state.since_prune = state.since_prune.saturating_add(1);
 
-        let ReplayState { seen, wal, .. } = &mut *state;
+        let ReplayState { wal, .. } = &mut *state;
         if let Some(wal) = wal.as_mut() {
             let record = PersistedNonce {
                 nonce: hex::encode(nonce),
@@ -386,10 +504,31 @@ impl ReplayGuard {
                 ReplayError::Persistence(format!("could not encode replay record: {error}"))
             })?;
             line.push('\n');
-            wal.file.write_all(line.as_bytes())?;
-            wal.file.flush()?;
+            // Persist before accepting. sync_data makes an acknowledged nonce
+            // survive a crash; on any failure nothing is inserted. A short or
+            // failed append is truncated back so the next startup does not
+            // choke on a fragment from a record that was never acknowledged.
+            let start = wal.file.metadata()?.len();
+            let write_result = wal
+                .file
+                .write_all(line.as_bytes())
+                .and_then(|()| wal.file.flush());
+            if let Err(error) = write_result {
+                let _ = wal.file.set_len(start);
+                return Err(error.into());
+            }
+            if let Err(error) = wal.file.sync_data() {
+                let _ = wal.file.set_len(start);
+                return Err(error.into());
+            }
             wal.lines = wal.lines.saturating_add(1);
+        }
 
+        state.seen.insert(nonce, expires_at);
+        state.since_prune = state.since_prune.saturating_add(1);
+
+        let ReplayState { seen, wal, .. } = &mut *state;
+        if let Some(wal) = wal.as_mut() {
             if wal.lines > self.max_entries.saturating_mul(2) {
                 rewrite_state(&wal.path, seen)?;
                 wal.file = std::fs::OpenOptions::new()
@@ -411,13 +550,61 @@ impl ReplayGuard {
     }
 }
 
-fn rewrite_state(
-    path: &std::path::Path,
-    seen: &HashMap<[u8; NONCE_LEN], u64>,
-) -> Result<(), ReplayError> {
+fn state_lock_path(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "replay".to_string());
+    path.with_file_name(format!(".{name}.lock"))
+}
+
+fn acquire_state_lock(path: &Path) -> Result<std::fs::File, ReplayError> {
+    let lock_path = state_lock_path(path);
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock.try_lock_exclusive().map_err(|_| {
+        ReplayError::Persistence(format!(
+            "replay state {} is locked by another process",
+            path.display()
+        ))
+    })?;
+    Ok(lock)
+}
+
+/// A crash can leave a final record without its terminating newline. That
+/// record was never acknowledged (fsync happens after the full line write), so
+/// truncating it is safe. Complete malformed records still fail closed.
+fn drop_incomplete_trailing_record(path: &Path) -> Result<(), ReplayError> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let data = std::fs::read(path)?;
+    if data.is_empty() || data.last() == Some(&b'\n') {
+        return Ok(());
+    }
+    let complete_len = data
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    eprintln!(
+        "q-sentinel: truncating {} bytes of incomplete trailing replay state",
+        data.len().saturating_sub(complete_len)
+    );
+    let file = std::fs::OpenOptions::new().write(true).open(path)?;
+    file.set_len(complete_len as u64)?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn rewrite_state(path: &Path, seen: &HashMap<[u8; NONCE_LEN], u64>) -> Result<(), ReplayError> {
     let tmp = state_temp_path(path);
     {
-        let file = std::fs::File::create(&tmp)?;
+        let file = std::fs::File::create_new(&tmp)?;
         let mut writer = std::io::BufWriter::new(file);
         for (nonce, expires_at) in seen {
             let record = PersistedNonce {
@@ -437,19 +624,33 @@ fn rewrite_state(
     Ok(())
 }
 
-/// Crash-safe compaction target: same directory as the state file, unique per
-/// process so concurrent writers or stale files cannot collide.
-fn state_temp_path(path: &std::path::Path) -> std::path::PathBuf {
+/// Crash-safe compaction target: same directory as the state file, random per
+/// attempt so stale files or concurrent writers cannot collide.
+fn state_temp_path(path: &Path) -> PathBuf {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| "replay".to_string());
-    path.with_file_name(format!(".{name}.tmp.{}", std::process::id()))
+    let mut suffix = [0u8; 8];
+    OsRng.fill_bytes(&mut suffix);
+    path.with_file_name(format!(".{name}.tmp.{}", hex::encode(suffix)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn context<'a>(body: &'a [u8], nonce: &'a str) -> EnvelopeContext<'a> {
+        EnvelopeContext {
+            method: "POST",
+            path: "/mcp",
+            query: "",
+            content_type: "application/json",
+            timestamp: 1_700_000_000,
+            nonce,
+            body,
+        }
+    }
 
     fn keypair() -> EnvelopeKeypair {
         EnvelopeKeypair::generate()
@@ -459,32 +660,121 @@ mod tests {
     fn sign_and_verify_roundtrip() {
         let keypair = keypair();
         let nonce = hex::encode(generate_nonce());
-        let signature = keypair
-            .sign(1_700_000_000, &nonce, b"{\"jsonrpc\":\"2.0\"}")
-            .unwrap();
+        let ctx = context(br#"{"jsonrpc":"2.0"}"#, &nonce);
+        let signature = keypair.sign(&ctx).unwrap();
         assert_eq!(signature.len(), ML_DSA_65_SIGNATURE_LEN);
-        keypair
-            .verify(1_700_000_000, &nonce, b"{\"jsonrpc\":\"2.0\"}", &signature)
-            .unwrap();
+        keypair.verify(&ctx, &signature).unwrap();
     }
 
     #[test]
-    fn tampering_any_bound_field_fails() {
+    fn every_bound_field_is_authenticated() {
         let keypair = keypair();
         let nonce = hex::encode(generate_nonce());
         let body = br#"{"jsonrpc":"2.0","method":"tools/call"}"#;
-        let signature = keypair.sign(1_700_000_000, &nonce, body).unwrap();
+        let signature = keypair.sign(&context(body, &nonce)).unwrap();
 
+        let mutations: [EnvelopeContext<'_>; 6] = [
+            EnvelopeContext {
+                method: "PUT",
+                ..context(body, &nonce)
+            },
+            EnvelopeContext {
+                path: "/other",
+                ..context(body, &nonce)
+            },
+            EnvelopeContext {
+                query: "x=1",
+                ..context(body, &nonce)
+            },
+            EnvelopeContext {
+                content_type: "text/plain",
+                ..context(body, &nonce)
+            },
+            EnvelopeContext {
+                timestamp: 1_700_000_001,
+                ..context(body, &nonce)
+            },
+            EnvelopeContext {
+                nonce: "00",
+                ..context(body, &nonce)
+            },
+        ];
+        for mutation in mutations {
+            assert!(
+                keypair.verify(&mutation, &signature).is_err(),
+                "mutation was accepted: {mutation:?}"
+            );
+        }
         let tampered_body = br#"{"jsonrpc":"2.0","method":"tools/call","params":{}}"#;
         assert!(keypair
-            .verify(1_700_000_000, &nonce, tampered_body, &signature)
+            .verify(&context(tampered_body, &nonce), &signature)
             .is_err());
-        assert!(keypair
-            .verify(1_700_000_001, &nonce, body, &signature)
-            .is_err());
-        assert!(keypair
-            .verify(1_700_000_000, "00", body, &signature)
-            .is_err());
+    }
+
+    #[test]
+    fn field_boundaries_are_unambiguous() {
+        let nonce = "aa".repeat(NONCE_LEN);
+        let left = envelope_message(&EnvelopeContext {
+            method: "POST",
+            path: "/mcp",
+            query: "a=b",
+            content_type: "application/json",
+            timestamp: 1,
+            nonce: &nonce,
+            body: b"x",
+        })
+        .unwrap();
+        let right = envelope_message(&EnvelopeContext {
+            method: "POST",
+            path: "/mcp?a=b",
+            query: "",
+            content_type: "application/json",
+            timestamp: 1,
+            nonce: &nonce,
+            body: b"x",
+        });
+        assert!(right.is_err(), "path smuggled a query through a separator");
+        let moved = envelope_message(&EnvelopeContext {
+            method: "POST",
+            path: "/mcp",
+            query: "",
+            content_type: "application/json; a=b",
+            timestamp: 1,
+            nonce: &nonce,
+            body: b"x",
+        })
+        .unwrap();
+        assert_ne!(left, moved);
+    }
+
+    #[test]
+    fn malformed_fields_are_rejected() {
+        let nonce = "aa".repeat(NONCE_LEN);
+        let base = context(b"x", &nonce);
+        for bad in [
+            EnvelopeContext {
+                method: "P OST",
+                ..base
+            },
+            EnvelopeContext {
+                path: "mcp",
+                ..base
+            },
+            EnvelopeContext {
+                query: "?x=1",
+                ..base
+            },
+            EnvelopeContext {
+                content_type: "",
+                ..base
+            },
+            EnvelopeContext {
+                nonce: "zz",
+                ..base
+            },
+        ] {
+            assert!(envelope_message(&bad).is_err(), "accepted: {bad:?}");
+        }
     }
 
     #[test]
@@ -492,17 +782,18 @@ mod tests {
         let signer = keypair();
         let other = keypair();
         let nonce = hex::encode(generate_nonce());
-        let signature = signer.sign(100, &nonce, b"x").unwrap();
+        let ctx = context(b"x", &nonce);
+        let signature = signer.sign(&ctx).unwrap();
         assert_eq!(
-            other.verify(100, &nonce, b"x", &signature),
+            other.verify(&ctx, &signature),
             Err(CryptoError::InvalidSignature)
         );
         assert_eq!(
-            verify_signature(&[0u8; 10], 100, &nonce, b"x", &signature),
+            verify_signature(&[0u8; 10], &ctx, &signature),
             Err(CryptoError::PublicKeyLength)
         );
         assert_eq!(
-            signer.verify(100, &nonce, b"x", &[0u8; 5]),
+            signer.verify(&ctx, &[0u8; 5]),
             Err(CryptoError::SignatureLength)
         );
     }
@@ -517,6 +808,20 @@ mod tests {
         assert_eq!(original.fingerprint_sha3().len(), 64);
         assert_eq!(original.public_key().len(), ML_DSA_65_VERIFYING_KEY_LEN);
         assert!(EnvelopeKeypair::from_seed(&[1u8; 31]).is_err());
+    }
+
+    #[test]
+    fn uppercase_nonce_canonicalizes_in_the_signed_message() {
+        let upper = "AABBCCDDEEFF00112233445566778899";
+        let lower = upper.to_ascii_lowercase();
+        assert_eq!(
+            envelope_message(&context(b"x", upper)).unwrap(),
+            envelope_message(&context(b"x", &lower)).unwrap()
+        );
+
+        let keypair = keypair();
+        let signature = keypair.sign(&context(b"x", upper)).unwrap();
+        keypair.verify(&context(b"x", &lower), &signature).unwrap();
     }
 
     #[test]
@@ -543,7 +848,6 @@ mod tests {
             guard.record_nonce([3u8; NONCE_LEN], 100),
             Err(ReplayError::CacheExhausted)
         );
-        // At t = 121 the entries from t = 100 expired (100 + 2*10 < 121).
         guard.record_nonce([3u8; NONCE_LEN], 121).unwrap();
         assert_eq!(guard.len(), 1);
     }
@@ -566,13 +870,23 @@ mod tests {
     }
 
     #[test]
+    fn replay_state_excludes_other_processes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.jsonl");
+        let _guard = ReplayGuard::open(300, 100, Some(&path)).unwrap();
+        assert!(matches!(
+            ReplayGuard::open(300, 100, Some(&path)),
+            Err(ReplayError::Persistence(_))
+        ));
+    }
+
+    #[test]
     fn replay_state_prunes_expired_records_on_load() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("replay.jsonl");
         let nonce = [9u8; NONCE_LEN];
         {
             let guard = ReplayGuard::open(1, 100, Some(&path)).unwrap();
-            // Far in the past: expiry is 1_002, long before the real clock.
             guard.record_nonce(nonce, 1_000).unwrap();
         }
         let reopened = ReplayGuard::open(1, 100, Some(&path)).unwrap();
@@ -592,36 +906,38 @@ mod tests {
     }
 
     #[test]
-    fn uppercase_nonce_canonicalizes_in_the_signed_message() {
-        let upper = "AABBCCDDEEFF00112233445566778899";
-        let lower = upper.to_ascii_lowercase();
-        assert_eq!(
-            envelope_message(1_700_000_000, upper, b"x"),
-            envelope_message(1_700_000_000, &lower, b"x")
-        );
-
-        let keypair = keypair();
-        let signature = keypair.sign(1_700_000_000, upper, b"x").unwrap();
-        keypair
-            .verify(1_700_000_000, &lower, b"x", &signature)
-            .unwrap();
-        let signature = keypair.sign(1_700_000_000, &lower, b"x").unwrap();
-        keypair
-            .verify(1_700_000_000, upper, b"x", &signature)
-            .unwrap();
+    fn blank_replay_state_line_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.jsonl");
+        std::fs::write(&path, "\n").unwrap();
+        assert!(matches!(
+            ReplayGuard::open(300, 100, Some(&path)),
+            Err(ReplayError::Persistence(_))
+        ));
     }
 
     #[test]
-    fn replay_guard_sweeps_expired_entries_lazily() {
-        let guard = ReplayGuard::new(1, 100_000);
-        for i in 0..600u64 {
-            let mut nonce = [0u8; NONCE_LEN];
-            nonce[..8].copy_from_slice(&i.to_le_bytes());
-            guard.record_nonce(nonce, i * 10).unwrap();
-        }
-        // Every entry expires 2 seconds after insertion, so only the current
-        // prune interval can still be resident.
-        assert!(guard.len() <= PRUNE_INTERVAL);
+    fn incomplete_trailing_record_is_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.jsonl");
+        let now = unix_now();
+        let complete = PersistedNonce {
+            nonce: hex::encode([1u8; NONCE_LEN]),
+            expires_at_unix: now + 10_000,
+        };
+        let mut text = serde_json::to_string(&complete).unwrap();
+        text.push('\n');
+        text.push_str("{\"nonce\":\"02");
+        std::fs::write(&path, text).unwrap();
+
+        let guard = ReplayGuard::open(300, 100, Some(&path)).unwrap();
+        assert_eq!(
+            guard.record_nonce([1u8; NONCE_LEN], now),
+            Err(ReplayError::DuplicateNonce)
+        );
+        let reloaded = std::fs::read_to_string(&path).unwrap();
+        assert!(reloaded.ends_with('\n'));
+        assert!(!reloaded.contains("{\"nonce\":\"02"));
     }
 
     #[test]
@@ -677,6 +993,7 @@ mod tests {
             "temporary files leaked: {leftovers:?}"
         );
 
+        drop(guard);
         let reopened = ReplayGuard::open(1, 2, Some(&path)).unwrap();
         assert_eq!(
             reopened.record_nonce([5u8; NONCE_LEN], unix_now()),
@@ -685,22 +1002,51 @@ mod tests {
     }
 
     #[test]
+    fn replay_guard_sweeps_expired_entries_lazily() {
+        let guard = ReplayGuard::new(1, 100_000);
+        for i in 0..600u64 {
+            let mut nonce = [0u8; NONCE_LEN];
+            nonce[..8].copy_from_slice(&i.to_le_bytes());
+            guard.record_nonce(nonce, i * 10).unwrap();
+        }
+        assert!(guard.len() <= PRUNE_INTERVAL);
+    }
+
+    #[test]
+    fn concurrent_duplicate_records_accept_exactly_one() {
+        let guard = std::sync::Arc::new(ReplayGuard::new(300, 1_000));
+        let nonce = [4u8; NONCE_LEN];
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let guard = std::sync::Arc::clone(&guard);
+            handles.push(std::thread::spawn(move || guard.record_nonce(nonce, 1_600)));
+        }
+        let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| **result == Err(ReplayError::DuplicateNonce))
+                .count(),
+            15
+        );
+    }
+
+    #[test]
     fn verify_cost_is_measured_not_guessed() {
         let keypair = keypair();
         let nonce = hex::encode(generate_nonce());
         let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
-        let signature = keypair.sign(1_700_000_000, &nonce, body).unwrap();
+        let ctx = context(body, &nonce);
+        let signature = keypair.sign(&ctx).unwrap();
 
         let iterations = 200;
         let started = std::time::Instant::now();
         for _ in 0..iterations {
-            keypair
-                .verify(1_700_000_000, &nonce, body, &signature)
-                .unwrap();
+            keypair.verify(&ctx, &signature).unwrap();
         }
         let per_verify_us = started.elapsed().as_micros() as f64 / iterations as f64;
         println!("ML-DSA-65 verify: {per_verify_us:.1} us/op over {iterations} ops");
-        // Generous ceiling: debug builds are much slower than release builds.
         assert!(per_verify_us < 100_000.0);
     }
 }
