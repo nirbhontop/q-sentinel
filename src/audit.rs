@@ -12,6 +12,17 @@
 //! reordering any entry breaks verification from that point onward. The log is
 //! opened only after an existing chain verifies; a tampered log refuses to
 //! start rather than silently extending a broken chain.
+//!
+//! Tamper-evidence scope is exact: the chain proves that no interior entry was
+//! altered, inserted, deleted, or reordered *relative to the file as it exists*.
+//! It does **not** protect against an attacker who rewrites the entire file and
+//! recomputes every hash from genesis. That is what the `--expect-hash` anchor
+//! is for: record the terminal hash out of band (CI, another host, a signed
+//! release note) and pass it to `q-sentinel audit-check --expect-hash`. An
+//! attacker who can rewrite the whole log cannot forge the anchor.
+//!
+//! The log file is held with an exclusive advisory lock for the process
+//! lifetime; a second process that tries to open the same log fails closed.
 
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -19,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use thiserror::Error;
@@ -32,6 +44,10 @@ pub enum AuditError {
     Io(#[from] std::io::Error),
     #[error("audit chain broken at line {line}: {reason}")]
     BrokenChain { line: u64, reason: String },
+    #[error("audit sequence number overflowed")]
+    Overflow,
+    #[error("audit log is locked by another process")]
+    Locked,
     #[error("audit log lock is poisoned")]
     Poisoned,
 }
@@ -58,10 +74,13 @@ struct AuditState {
     seq: u64,
 }
 
-/// Append-only, hash-chained log guarded by a mutex.
+/// Append-only, hash-chained log guarded by a mutex and an exclusive file lock.
 pub struct AuditLog {
     path: PathBuf,
     state: Mutex<AuditState>,
+    /// Held for the process lifetime; prevents two writers interleaving seq
+    /// numbers into one chain, which would make the log unverifiable.
+    _lock: File,
 }
 
 impl AuditLog {
@@ -74,6 +93,8 @@ impl AuditLog {
                 std::fs::create_dir_all(parent)?;
             }
         }
+
+        let lock = acquire_lock(&path)?;
 
         let (prev, seq) = if path.exists() && std::fs::metadata(&path)?.len() > 0 {
             let report = verify_chain(&path)?;
@@ -98,6 +119,7 @@ impl AuditLog {
         Ok(Self {
             path,
             state: Mutex::new(AuditState { file, prev, seq }),
+            _lock: lock,
         })
     }
 
@@ -109,12 +131,15 @@ impl AuditLog {
     /// blocked request survives an immediate process kill or power loss.
     pub fn record(&self, event: &str, detail: &str) -> Result<(), AuditError> {
         let mut state = self.state.lock().map_err(|_| AuditError::Poisoned)?;
-        state.seq = state.seq.saturating_add(1);
+        // Compute the next sequence locally. A failed append must not advance
+        // the in-memory sequence, or the next successful line would leave a gap
+        // and verification would reject this process's own log at restart.
+        let next_seq = state.seq.checked_add(1).ok_or(AuditError::Overflow)?;
         let ts_unix = unix_now();
-        let hash = compute_hash(&state.prev, state.seq, ts_unix, event, detail);
+        let hash = compute_hash(&state.prev, next_seq, ts_unix, event, detail);
 
         let entry = AuditEntry {
-            seq: state.seq,
+            seq: next_seq,
             ts_unix,
             event: event.to_string(),
             detail: detail.to_string(),
@@ -124,30 +149,70 @@ impl AuditLog {
         let mut line = serde_json::to_string(&entry)
             .map_err(|error| AuditError::Io(std::io::Error::other(error)))?;
         line.push('\n');
-        {
+
+        // Capture the pre-append length so a short write can be truncated back
+        // to the last durable line instead of leaving a fragment that would
+        // fail verification on the next startup.
+        let start = state.file.metadata()?.len();
+        let write_result = {
             let mut writer = BufWriter::new(&mut state.file);
-            writer.write_all(line.as_bytes())?;
-            writer.flush()?;
+            writer
+                .write_all(line.as_bytes())
+                .and_then(|()| writer.flush())
+        };
+        if let Err(error) = write_result {
+            let _ = state.file.set_len(start);
+            return Err(error.into());
         }
-        state.file.sync_data()?;
+        if let Err(error) = state.file.sync_data() {
+            let _ = state.file.set_len(start);
+            return Err(error.into());
+        }
+
+        // Only after the durable append succeeds does the in-memory chain move.
+        state.seq = next_seq;
         state.prev = hash;
         Ok(())
     }
 }
 
+fn acquire_lock(path: &Path) -> Result<File, AuditError> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "audit".to_string());
+    let lock_path = path.with_file_name(format!(".{name}.lock"));
+    let lock = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock.try_lock_exclusive().map_err(|_| AuditError::Locked)?;
+    Ok(lock)
+}
+
 /// Verify a complete audit log. Returns the number of entries and the terminal
 /// hash; fails on the first broken link or recomputed-hash mismatch.
+///
+/// An empty line is a structural corruption, not whitespace: the writer never
+/// emits one, so its presence means the file was modified outside this
+/// process. Verification fails closed.
 pub fn verify_chain(path: impl AsRef<Path>) -> Result<AuditReport, AuditError> {
     let file = File::open(path.as_ref())?;
     let reader = BufReader::new(file);
     let mut expected_prev = GENESIS_HASH;
     let mut expected_seq = 1u64;
+    let mut count = 0u64;
 
     for (index, line) in reader.lines().enumerate() {
         let line_number = index as u64 + 1;
         let line = line?;
         if line.trim().is_empty() {
-            continue;
+            return Err(AuditError::BrokenChain {
+                line: line_number,
+                reason: "blank line in audit log".into(),
+            });
         }
         let entry: AuditEntry =
             serde_json::from_str(&line).map_err(|error| AuditError::BrokenChain {
@@ -182,13 +247,34 @@ pub fn verify_chain(path: impl AsRef<Path>) -> Result<AuditReport, AuditError> {
         }
 
         expected_prev = recomputed;
-        expected_seq = expected_seq.saturating_add(1);
+        expected_seq = expected_seq.checked_add(1).ok_or(AuditError::Overflow)?;
+        count = count.checked_add(1).ok_or(AuditError::Overflow)?;
     }
 
     Ok(AuditReport {
-        entries: expected_seq - 1,
+        entries: count,
         last_hash: hex::encode(expected_prev),
     })
+}
+
+/// Verify the chain and additionally require the terminal hash to equal an
+/// externally held anchor. This is the only check that defends against an
+/// attacker who rewrites the whole file and recomputes every link.
+pub fn verify_chain_anchored(
+    path: impl AsRef<Path>,
+    expected_last_hash: &str,
+) -> Result<AuditReport, AuditError> {
+    let report = verify_chain(path)?;
+    if !report
+        .last_hash
+        .eq_ignore_ascii_case(expected_last_hash.trim())
+    {
+        return Err(AuditError::BrokenChain {
+            line: report.entries,
+            reason: "terminal hash does not match the external anchor".into(),
+        });
+    }
+    Ok(report)
 }
 
 fn compute_hash(prev: &[u8; 32], seq: u64, ts_unix: u64, event: &str, detail: &str) -> [u8; 32] {
@@ -334,5 +420,114 @@ mod tests {
             Err(AuditError::BrokenChain { .. })
         ));
         assert!(AuditLog::open(&second).is_err());
+    }
+
+    #[test]
+    fn blank_line_is_corruption_not_whitespace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let log = AuditLog::open(&path).unwrap();
+        log.record("a", "1").unwrap();
+        drop(log);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{text}\n")).unwrap();
+        assert!(matches!(
+            verify_chain(&path),
+            Err(AuditError::BrokenChain { .. })
+        ));
+        assert!(AuditLog::open(&path).is_err());
+    }
+
+    #[test]
+    fn second_writer_cannot_share_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let _first = AuditLog::open(&path).unwrap();
+        assert!(matches!(AuditLog::open(&path), Err(AuditError::Locked)));
+    }
+
+    #[test]
+    fn external_anchor_rejects_full_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let log = AuditLog::open(&path).unwrap();
+        log.record("a", "1").unwrap();
+        log.record("b", "2").unwrap();
+        let anchored = verify_chain(&path).unwrap().last_hash;
+        drop(log);
+
+        // Rewrite the file as if only the first entry ever existed. Internally
+        // consistent, but the anchored terminal hash no longer matches.
+        let lines: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        std::fs::write(&path, format!("{}\n", lines[0])).unwrap();
+
+        assert!(
+            verify_chain(&path).is_ok(),
+            "truncated chain is self-consistent"
+        );
+        assert!(matches!(
+            verify_chain_anchored(&path, &anchored),
+            Err(AuditError::BrokenChain { .. })
+        ));
+        let current = verify_chain(&path).unwrap().last_hash;
+        assert_eq!(verify_chain_anchored(&path, &current).unwrap().entries, 1);
+    }
+
+    #[test]
+    fn unanchored_rewrite_is_detectable_only_by_anchor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let log = AuditLog::open(&path).unwrap();
+        log.record("a", "1").unwrap();
+        log.record("b", "2").unwrap();
+        drop(log);
+
+        let original_anchor = verify_chain(&path).unwrap().last_hash;
+
+        // Attacker truncates to the first entry, then appends a forged entry
+        // with a correctly recomputed chain from that point.
+        let first: AuditEntry = serde_json::from_str(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let prev = hex::decode(&first.hash).unwrap();
+        let prev: [u8; 32] = prev.as_slice().try_into().unwrap();
+        let forged_ts = 1_800_000_000u64;
+        let forged_hash = compute_hash(&prev, 2, forged_ts, "nonce_replay", "forged");
+        let forged = AuditEntry {
+            seq: 2,
+            ts_unix: forged_ts,
+            event: "nonce_replay".into(),
+            detail: "forged".into(),
+            prev_hash: hex::encode(prev),
+            hash: hex::encode(forged_hash),
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                serde_json::to_string(&first).unwrap(),
+                serde_json::to_string(&forged).unwrap()
+            ),
+        )
+        .unwrap();
+
+        assert!(
+            verify_chain(&path).is_ok(),
+            "hash-only chain cannot detect a recomputed rewrite"
+        );
+        assert!(
+            verify_chain_anchored(&path, &original_anchor).is_err(),
+            "anchor failed to detect a recomputed rewrite"
+        );
     }
 }

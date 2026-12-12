@@ -2,9 +2,10 @@
 schema_version = 1
 
 # When false, every new upstream TLS handshake must negotiate X25519MLKEM768.
+# Pooled connections are re-checked against the current policy before reuse.
 allow_classical_fallback = false
 
-# When true, every POST must carry a valid ML-DSA-65 envelope.
+# When true, every POST must carry a valid ML-DSA-65 envelope v2.
 require_ml_dsa = true
 
 # Requests whose timestamps drift outside this window are rejected.
@@ -18,24 +19,56 @@ revoked_key_sha3 = []
 # Empty = any non-revoked key is accepted.
 # allowed_key_sha3 = []
 
+# Maximum simultaneously in-flight proxy requests. Expensive work (signature
+# verification, body buffering) only happens while holding a slot.
+max_concurrent_requests = 64
+
+# Maximum simultaneously relaying streaming responses; must not exceed
+# max_concurrent_requests. Slow clients cannot hold more than this many
+# upstream connections open through the stream relay.
+max_concurrent_streams = 32
+
+# Total wall-clock budget per non-streaming request (connect + send + read).
+request_timeout_secs = 30
+
+# Budget for one upstream TCP connect attempt; must not exceed the total.
+connect_timeout_secs = 10
+
+# Paths the proxy will forward, matched exactly. The default when omitted is
+# just "/mcp"; anything else is rejected before verification. The query string
+# is allowed and is bound into the signed envelope.
+# allowed_paths = ["/mcp"]
+
 # Hard ceiling on in-memory nonce records. When full, new nonces are refused.
 max_replay_entries = 100000
 
-# Optional JSONL WAL that preserves replay protection across restarts.
-# Relative paths resolve against the proxy's working directory.
+# Optional JSONL WAL that preserves replay protection across restarts. The
+# state file is exclusively locked for the process lifetime; a second process
+# fails to start rather than racing. Accepted nonces are fsynced before they
+# are acknowledged. Relative paths resolve against the working directory.
 # replay_state_path = "state/replay.jsonl"
 
 # Maximum buffered request body and non-streaming response body, in bytes.
 max_body_bytes = 2097152
 
-# Byte ceiling for one streaming/SSE response, and the maximum idle gap
-# between two chunks before the relay is aborted and audited.
+# Byte ceiling for one streaming/SSE response, the maximum idle gap between two
+# chunks, and the hard lifetime ceiling for one streamed response.
 max_stream_bytes = 8388608
 stream_chunk_timeout_secs = 15
+max_stream_duration_secs = 300
 
 # Bounded idle upstream connection pool per authority + policy digest.
 max_idle_per_host = 8
 idle_timeout_secs = 60
+
+# When true (default), a failed audit write turns the response into 503.
+# When false, the rejection still ships but the failure is reported on stderr
+# and counted in qsentinel_audit_failures_total. Neither mode is silent.
+audit_fail_closed = true
+
+# Health and metrics respond only to loopback peers unless this is enabled.
+# They expose the policy digest, upstream address, and rejection counters.
+# allow_remote_health_metrics = false
 
 # Optional PEM bundle added to the Mozilla trust roots for the upstream.
 # upstream_ca_pem = "certs/private-ca.pem"

@@ -27,6 +27,10 @@ pub const OVERRIDE_PREFIX: &str = "x-qsentinel-override-";
 /// Largest replay window accepted by the loader (7 days).
 pub const MAX_REPLAY_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
+/// Maximum accepted request header block, in bytes. Headers larger than this
+/// are rejected before axum buffers an unbounded map.
+pub const MAX_HEADER_BYTES: usize = 64 * 1024;
+
 fn default_max_replay_entries() -> usize {
     100_000
 }
@@ -43,12 +47,40 @@ fn default_stream_chunk_timeout_secs() -> u64 {
     15
 }
 
+fn default_max_stream_duration_secs() -> u64 {
+    300
+}
+
 fn default_max_idle_per_host() -> usize {
     8
 }
 
 fn default_idle_timeout_secs() -> u64 {
     60
+}
+
+fn default_max_concurrent_requests() -> usize {
+    64
+}
+
+fn default_max_concurrent_streams() -> usize {
+    32
+}
+
+fn default_request_timeout_secs() -> u64 {
+    30
+}
+
+fn default_connect_timeout_secs() -> u64 {
+    10
+}
+
+fn default_false() -> bool {
+    false
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Error)]
@@ -97,14 +129,44 @@ pub struct Policy {
     /// Maximum idle gap between two streaming chunks.
     #[serde(default = "default_stream_chunk_timeout_secs")]
     stream_chunk_timeout_secs: u64,
+    /// Hard ceiling on the wall-clock lifetime of one streamed response.
+    #[serde(default = "default_max_stream_duration_secs")]
+    max_stream_duration_secs: u64,
     /// Idle upstream connections kept per authority + policy digest.
     #[serde(default = "default_max_idle_per_host")]
     max_idle_per_host: usize,
     /// Age after which an idle pooled connection is evicted.
     #[serde(default = "default_idle_timeout_secs")]
     idle_timeout_secs: u64,
-    /// Optional PEM bundle trusted in addition to the Mozilla roots. This lets
-    /// an operator pin a private upstream CA without weakening verification.
+    /// Maximum simultaneously in-flight proxy requests.
+    #[serde(default = "default_max_concurrent_requests")]
+    max_concurrent_requests: usize,
+    /// Maximum simultaneously relaying streaming responses.
+    #[serde(default = "default_max_concurrent_streams")]
+    max_concurrent_streams: usize,
+    /// Total wall-clock budget for one non-streaming request (connect + send +
+    /// read), covering the case where every individual step is within its own
+    /// timeout but the sum is not.
+    #[serde(default = "default_request_timeout_secs")]
+    request_timeout_secs: u64,
+    /// Budget for one upstream TCP connect attempt.
+    #[serde(default = "default_connect_timeout_secs")]
+    connect_timeout_secs: u64,
+    /// Paths the proxy will forward. Empty means `/mcp` only; a configured
+    /// list replaces the default. Paths are matched exactly after decoding.
+    #[serde(default)]
+    allowed_paths: Vec<String>,
+    /// When true, a failed audit write rejects the request (503). When false,
+    /// the request proceeds and the failure is reported on stderr and in
+    /// metrics. Either way a write failure is never silent.
+    #[serde(default = "default_true")]
+    audit_fail_closed: bool,
+    /// Health and metrics endpoints respond only to loopback peers unless this
+    /// is enabled. They never carry secrets, but they reveal policy digests,
+    /// upstream addresses, and rejection counters.
+    #[serde(default = "default_false")]
+    allow_remote_health_metrics: bool,
+    /// Optional PEM bundle trusted in addition to the Mozilla roots.
     #[serde(default)]
     upstream_ca_pem: Option<PathBuf>,
     #[serde(skip)]
@@ -194,6 +256,11 @@ impl Policy {
                 "stream_chunk_timeout_secs must be between 1 and 300".into(),
             ));
         }
+        if self.max_stream_duration_secs == 0 || self.max_stream_duration_secs > 3600 {
+            return Err(PolicyError::Invalid(
+                "max_stream_duration_secs must be between 1 and 3600".into(),
+            ));
+        }
         if self.max_idle_per_host > 64 {
             return Err(PolicyError::Invalid(
                 "max_idle_per_host must not exceed 64".into(),
@@ -202,6 +269,33 @@ impl Policy {
         if self.idle_timeout_secs == 0 || self.idle_timeout_secs > 3600 {
             return Err(PolicyError::Invalid(
                 "idle_timeout_secs must be between 1 and 3600".into(),
+            ));
+        }
+        if self.max_concurrent_requests == 0 || self.max_concurrent_requests > 10_000 {
+            return Err(PolicyError::Invalid(
+                "max_concurrent_requests must be between 1 and 10000".into(),
+            ));
+        }
+        if self.max_concurrent_streams == 0
+            || self.max_concurrent_streams > self.max_concurrent_requests
+        {
+            return Err(PolicyError::Invalid(
+                "max_concurrent_streams must be between 1 and max_concurrent_requests".into(),
+            ));
+        }
+        if self.request_timeout_secs == 0 || self.request_timeout_secs > 3600 {
+            return Err(PolicyError::Invalid(
+                "request_timeout_secs must be between 1 and 3600".into(),
+            ));
+        }
+        if self.connect_timeout_secs == 0 || self.connect_timeout_secs > 300 {
+            return Err(PolicyError::Invalid(
+                "connect_timeout_secs must be between 1 and 300".into(),
+            ));
+        }
+        if self.connect_timeout_secs > self.request_timeout_secs {
+            return Err(PolicyError::Invalid(
+                "connect_timeout_secs must not exceed request_timeout_secs".into(),
             ));
         }
         if let Some(path) = &self.replay_state_path {
@@ -219,6 +313,25 @@ impl Policy {
                 ));
             }
         }
+
+        // Normalize the path allowlist. An empty list means the single
+        // well-known MCP endpoint, never "anything".
+        if self.allowed_paths.is_empty() {
+            self.allowed_paths.push("/mcp".to_string());
+        }
+        let mut paths = Vec::with_capacity(self.allowed_paths.len());
+        for entry in &self.allowed_paths {
+            if !is_valid_path(entry) {
+                return Err(PolicyError::Invalid(format!(
+                    "allowed_paths entry `{entry}` must start with `/`, contain no query, fragment, or control characters"
+                )));
+            }
+            if !paths.contains(entry) {
+                paths.push(entry.clone());
+            }
+        }
+        self.allowed_paths = paths;
+
         Ok(())
     }
 
@@ -266,12 +379,44 @@ impl Policy {
         self.stream_chunk_timeout_secs
     }
 
+    pub fn max_stream_duration_secs(&self) -> u64 {
+        self.max_stream_duration_secs
+    }
+
     pub fn max_idle_per_host(&self) -> usize {
         self.max_idle_per_host
     }
 
     pub fn idle_timeout_secs(&self) -> u64 {
         self.idle_timeout_secs
+    }
+
+    pub fn max_concurrent_requests(&self) -> usize {
+        self.max_concurrent_requests
+    }
+
+    pub fn max_concurrent_streams(&self) -> usize {
+        self.max_concurrent_streams
+    }
+
+    pub fn request_timeout_secs(&self) -> u64 {
+        self.request_timeout_secs
+    }
+
+    pub fn connect_timeout_secs(&self) -> u64 {
+        self.connect_timeout_secs
+    }
+
+    pub fn allowed_paths(&self) -> &[String] {
+        &self.allowed_paths
+    }
+
+    pub fn audit_fail_closed(&self) -> bool {
+        self.audit_fail_closed
+    }
+
+    pub fn allow_remote_health_metrics(&self) -> bool {
+        self.allow_remote_health_metrics
     }
 
     pub fn upstream_ca_pem(&self) -> Option<&Path> {
@@ -281,6 +426,11 @@ impl Policy {
     /// SHA3-256 of the exact policy bytes, for operator pinning and audit.
     pub fn sha3_hex(&self) -> &str {
         &self.raw_sha3
+    }
+
+    /// True when `path` is exactly one of the configured forwardable paths.
+    pub fn is_path_allowed(&self, path: &str) -> bool {
+        self.allowed_paths.iter().any(|allowed| allowed == path)
     }
 
     /// Constant-time membership check of a hex-encoded public-key fingerprint.
@@ -315,6 +465,12 @@ impl Policy {
         }
         found == 1
     }
+}
+
+fn is_valid_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains(['?', '#'])
+        && !path.bytes().any(|byte| byte.is_ascii_control())
 }
 
 fn normalize_fingerprint(entry: &str, field: &str) -> Result<String, PolicyError> {
@@ -384,8 +540,16 @@ revoked_key_sha3 = []
         assert_eq!(policy.max_body_bytes(), 2 * 1024 * 1024);
         assert_eq!(policy.max_stream_bytes(), 8 * 1024 * 1024);
         assert_eq!(policy.stream_chunk_timeout_secs(), 15);
+        assert_eq!(policy.max_stream_duration_secs(), 300);
         assert_eq!(policy.max_idle_per_host(), 8);
         assert_eq!(policy.idle_timeout_secs(), 60);
+        assert_eq!(policy.max_concurrent_requests(), 64);
+        assert_eq!(policy.max_concurrent_streams(), 32);
+        assert_eq!(policy.request_timeout_secs(), 30);
+        assert_eq!(policy.connect_timeout_secs(), 10);
+        assert!(policy.audit_fail_closed());
+        assert!(!policy.allow_remote_health_metrics());
+        assert_eq!(policy.allowed_paths(), ["/mcp".to_string()]);
     }
 
     #[test]
@@ -490,8 +654,13 @@ revoked_key_sha3 = []
             ("max_body_bytes", "0"),
             ("max_stream_bytes", "0"),
             ("stream_chunk_timeout_secs", "0"),
+            ("max_stream_duration_secs", "0"),
             ("idle_timeout_secs", "0"),
             ("max_idle_per_host", "65"),
+            ("max_concurrent_requests", "0"),
+            ("max_concurrent_streams", "0"),
+            ("request_timeout_secs", "0"),
+            ("connect_timeout_secs", "0"),
         ] {
             let text = format!("{VALID}\n{field} = {value}\n");
             assert!(Policy::parse(&text).is_err(), "{field} = {value} accepted");
@@ -505,9 +674,45 @@ revoked_key_sha3 = []
     }
 
     #[test]
+    fn stream_limit_cannot_exceed_request_limit() {
+        let text = format!("{VALID}\nmax_concurrent_requests = 4\nmax_concurrent_streams = 8\n");
+        assert!(Policy::parse(&text).is_err());
+        let text = format!("{VALID}\nmax_concurrent_requests = 4\nmax_concurrent_streams = 4\n");
+        assert!(Policy::parse(&text).is_ok());
+    }
+
+    #[test]
+    fn connect_timeout_cannot_exceed_request_timeout() {
+        let text = format!("{VALID}\nrequest_timeout_secs = 5\nconnect_timeout_secs = 10\n");
+        assert!(Policy::parse(&text).is_err());
+    }
+
+    #[test]
     fn rejects_malformed_allowlist_entries() {
         let bad = format!("{VALID}\nallowed_key_sha3 = [\"nothex\"]\n");
         assert!(Policy::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn path_allowlist_defaults_and_validates() {
+        let policy = Policy::parse(VALID).unwrap();
+        assert!(policy.is_path_allowed("/mcp"));
+        assert!(!policy.is_path_allowed("/admin"));
+        assert!(!policy.is_path_allowed("/mcp/extra"));
+
+        let text = format!("{VALID}\nallowed_paths = [\"/mcp\", \"/rpc\"]\n");
+        let policy = Policy::parse(&text).unwrap();
+        assert!(policy.is_path_allowed("/mcp"));
+        assert!(policy.is_path_allowed("/rpc"));
+        assert!(!policy.is_path_allowed("/rpc/"));
+
+        for bad in ["mcp", "/mcp?x=1", "/mcp#frag", "/mcp\n"] {
+            let text = format!(
+                "{VALID}\nallowed_paths = [\"{}\"]\n",
+                bad.replace('\n', "\\n")
+            );
+            assert!(Policy::parse(&text).is_err(), "accepted path `{bad}`");
+        }
     }
 
     #[test]
