@@ -18,11 +18,21 @@ downgrade flags. `q-sentinel` is the policy enforcement point for that traffic:
   are rejected before verification or forwarding.
 - With `require_ml_dsa = true`, every POST must carry a valid detached
   ML-DSA-65 signature over the exact request bytes, timestamp, and nonce.
-- Revoked key fingerprints and replayed nonces are rejected.
-- With `allow_classical_fallback = false`, the TLS connection to the upstream
-  must negotiate `X25519MLKEM768` (TLS 1.3). If it does not, the connection is
-  closed before a single HTTP byte is sent.
+- Revoked key fingerprints are rejected, and so are keys outside a configured
+  allowlist. Revocation always wins over the allowlist.
+- Replayed nonces are rejected inside `replay_window_secs`, and the nonce cache
+  is hard-bounded by `max_replay_entries`. When `replay_state_path` is set, the
+  cache survives restarts through a flushed JSONL WAL.
+- With `allow_classical_fallback = false`, every new TLS connection to the
+  upstream must negotiate `X25519MLKEM768` (TLS 1.3). Pooled connections are
+  tagged with the group verified at handshake time and re-checked before reuse.
+  A downgrade closes the connection before a single HTTP byte is sent.
+- Request bodies larger than `max_body_bytes` are rejected from
+  `Content-Length` before the payload is read.
+- Streaming/SSE responses are relayed chunk by chunk under `max_stream_bytes`
+  and `stream_chunk_timeout_secs`; buffer, cap, and timeout aborts are audited.
 - Every rejection is appended to a SHA3-256 hash-chained JSONL audit log.
+- Counters are exposed on `GET /metrics` in Prometheus text format.
 
 `q-sentinel` protects traffic that flows through it. It does not attest the
 remote server beyond TLS, and it does not stop an agent that bypasses the proxy
@@ -33,10 +43,11 @@ is configured to use.
 
 ```
 src/
-  policy.rs   strict TOML load, validation, override-header detection
-  crypto.rs   ML-DSA-65 keygen/sign/verify, envelope binding, replay guard
+  policy.rs   strict TOML load, validation, allowlist/revocation, override detection
+  crypto.rs   ML-DSA-65 keygen/sign/verify, envelope binding, bounded replay guard + WAL
   audit.rs    hash-chained JSONL writer and chain verifier
-  proxy.rs    axum server, TLS group enforcement, upstream forwarding
+  proxy.rs    axum server, bounded upstream pool, TLS group enforcement,
+              streaming relay, metrics, forwarding
   main.rs     keygen / proxy / sign / audit-check CLI
 tests/
   adversarial_harness.rs   live TLS mock upstream + proxy socket tests
@@ -67,12 +78,29 @@ schema_version = 1
 allow_classical_fallback = false
 require_ml_dsa = true
 replay_window_secs = 300
+
 revoked_key_sha3 = []
+# allowed_key_sha3 = []            # empty = any non-revoked key
+
+max_replay_entries = 100000
+# replay_state_path = "state/replay.jsonl"
+
+max_body_bytes = 2097152
+max_stream_bytes = 8388608
+stream_chunk_timeout_secs = 15
+
+max_idle_per_host = 8
+idle_timeout_secs = 60
+
 # upstream_ca_pem = "certs/private-ca.pem"
 ```
 
-`revoked_key_sha3` entries are the SHA3-256 fingerprints printed by `keygen`.
-`upstream_ca_pem` optionally adds a private CA bundle to the Mozilla roots.
+`revoked_key_sha3` and `allowed_key_sha3` entries are the SHA3-256 fingerprints
+printed by `keygen`. An empty allowlist accepts any key that is not revoked; a
+non-empty allowlist accepts only listed keys, and a key present in both lists
+is rejected as revoked. `upstream_ca_pem` optionally adds a private CA bundle
+to the Mozilla roots. Relative paths are resolved against the proxy's working
+directory.
 
 ## Build and test
 
@@ -86,9 +114,10 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 ```
 
-`cargo test` runs 20 unit tests and 8 integration tests. The integration suite
-generates a private CA, starts a real rustls TLS mock upstream, runs the real
-`q-sentinel` binary on an ephemeral port, and drives it over TCP. It covers:
+`cargo test` runs 30 unit tests and 17 integration tests. The integration suite
+generates a private CA, starts a real rustls TLS mock upstream (JSON, delayed
+SSE, stalled SSE, and unbounded flood modes), runs the real `q-sentinel` binary
+on an ephemeral port, and drives it over TCP. It covers:
 
 - `test_valid_pqc_and_ml_dsa_passes`
 - `test_blocks_classical_tls_downgrade`
@@ -97,6 +126,15 @@ generates a private CA, starts a real rustls TLS mock upstream, runs the real
 - `test_blocks_replay_attack`
 - `test_blocks_revoked_key`
 - `test_sign_command_emits_verifiable_headers`
+- `test_pool_reuses_verified_connections`
+- `test_pool_evicts_connection_after_idle_timeout`
+- `test_streaming_sse_relay_preserves_chunks_and_type`
+- `test_stream_byte_cap_truncates_and_audits`
+- `test_stream_idle_timeout_aborts_and_audits`
+- `test_replay_state_survives_restart`
+- `test_key_allowlist_and_revocation_precedence`
+- `test_metrics_endpoint_counts_outcomes`
+- `test_rejects_oversized_request_before_reading`
 - `test_measures_proxy_overhead`
 
 ## Usage
@@ -135,8 +173,32 @@ Point a Streamable HTTP MCP client at `http://127.0.0.1:8443/mcp` and have it
 attach those headers to each request. `q-sentinel` is an HTTP proxy, not a
 stdio-to-HTTP bridge.
 
-Health check: `GET /healthz` prints the policy digest and enforcement flags.
-Only `POST` is proxied; all other methods return 405.
+Local endpoints: `GET /healthz` prints the policy digest, enforcement flags, and
+pool key; `GET /metrics` prints Prometheus counters. Only `POST` is proxied; any
+other method on a proxied path returns 405.
+
+## Metrics
+
+`GET /metrics` is deterministic: fixed label sets and fixed series order, with
+zero-valued series always present.
+
+```
+qsentinel_requests_total{outcome="ok"|"policy_override"|"sig_failure"|"replay"|"revoked"|"downgrade"|"upstream_error"|"body_too_large"|"method_not_allowed"}
+qsentinel_downgrade_blocks_total{reason="negotiated_group"}
+qsentinel_sig_failures_total{reason="missing_headers"|"malformed_headers"|"stale_timestamp"|"invalid_signature"|"revoked_key"|"key_not_allowed"}
+qsentinel_replay_blocks_total
+qsentinel_upstream_pool_reused_total
+```
+
+## Streaming
+
+Responses with `Content-Type: text/event-stream` or chunked transfer encoding
+are relayed as the upstream produces them. The relay stops at
+`max_stream_bytes` total bytes or when no chunk arrives for
+`stream_chunk_timeout_secs`; both aborts emit a `stream_aborted` audit entry
+with the reason. A streamed connection is never returned to the pool, because a
+partially consumed response cannot be reused safely. Non-streaming responses
+are buffered up to `max_body_bytes` as before.
 
 ## Audit log
 
@@ -163,8 +225,10 @@ Measured on this machine, not illustrative:
 
 | Measurement | Result |
 | --- | --- |
-| Proxy round trip, signed request, fresh TLS 1.3 upstream connection (`test_measures_proxy_overhead`, 100 sequential requests) | median 4.9 ms, p95 21.7 ms, max 33.4 ms |
-| ML-DSA-65 verification (`crypto::tests::verify_cost_is_measured_not_guessed`, 200 ops) | 238.8 µs/op |
+| Proxy round trip, first request through a cold proxy process (includes process warm-up and X25519MLKEM768 handshake) | 108–129 ms across four runs |
+| Proxy round trip, fresh TLS handshake on a warm proxy process | 6.3–20.3 ms across four runs |
+| Proxy round trip, pooled connection (`test_measures_proxy_overhead`, 100 sequential signed requests) | median 1.4–2.0 ms across four runs; p95 1.8–23.5 ms |
+| ML-DSA-65 verification (`crypto::tests::verify_cost_is_measured_not_guessed`, 200 ops) | 233.2 µs/op |
 
 Reproduce:
 
@@ -173,21 +237,36 @@ cargo test --release --test adversarial_harness test_measures_proxy_overhead -- 
 cargo test --release --lib crypto::tests::verify_cost_is_measured_not_guessed -- --nocapture
 ```
 
-The round trip includes a new TLS handshake to the upstream on every request
-and client-side request signing outside the timed section. Numbers will vary by
-CPU and loopback stack.
+The pooled measurement reuses one verified upstream connection across the
+100-request loop; client-side request signing happens outside the timed section.
+The fresh-handshake measurement waits for `idle_timeout_secs` to expire, then
+pays a new TLS handshake on an already warm process. The cold-process number
+adds one-time process page-in and crypto initialization on top of the handshake.
+p95 values vary run to run because host scheduling outliers land in the tail;
+medians were stable across runs. Numbers will vary by CPU and loopback stack.
 
 ## Security assumptions and limits
 
 - The policy file is trusted input. Its directory permissions are the
   operator's responsibility; a tampered policy is still loaded at startup.
+  There is no hot reload.
 - `keygen` writes the 32-byte seed as hex. Unix permissions are set to `0600`;
   on Windows, file ACLs must be set by the operator.
-- The replay cache is in memory and resets on restart. Timestamp freshness
-  still limits nonce reuse to the replay window.
+- The replay cache is bounded at `max_replay_entries`. When full it refuses new
+  nonces rather than evicting live replay evidence. Without
+  `replay_state_path` it resets on restart and timestamp freshness still limits
+  nonce reuse to the replay window; with it, expired records are pruned on load
+  and malformed state is a startup error.
 - The TLS group check observes the proxy's own upstream handshake. It is not
-  remote attestation.
-- Bodies are capped at 2 MiB. Streaming/SSE responses are not supported.
+  remote attestation. Reused pooled connections keep the group recorded at
+  their handshake and are checked against policy before every reuse.
+- Request bodies and buffered non-streaming responses are capped at
+  `max_body_bytes` (default 2 MiB). Streamed responses are capped at
+  `max_stream_bytes` (default 8 MiB) and `stream_chunk_timeout_secs` (default
+  15). Streamed responses are relayed byte for byte and are not buffered for
+  inspection.
+- Upstream HTTP/1.1 keep-alive only; the proxy does not attempt HTTP/2 or
+  HTTP/3 to the upstream.
 - The `ml-dsa` crate is the RustCrypto FIPS 204 implementation and has not
   received an independent public audit; evaluate an audited backend before
   production deployment.

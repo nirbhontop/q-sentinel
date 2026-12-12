@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body::Frame;
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::service::service_fn;
 use hyper::{Request, StatusCode};
 use hyper_util::client::legacy::Client;
@@ -22,14 +24,76 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
+use tokio_stream::wrappers::ReceiverStream;
 
 use q_sentinel::audit::verify_chain;
 use q_sentinel::crypto::EnvelopeKeypair;
 
 const BODY: &[u8] =
     br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{}}}"#;
+const JSON_OK: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#;
 const BIN: &str = env!("CARGO_BIN_EXE_q-sentinel");
+
+type TestBody = BoxBody<Bytes, std::io::Error>;
+
+/// Response shapes the mock upstream can produce.
+#[derive(Clone, Copy)]
+enum Mode {
+    /// Small static JSON payload, buffered by the proxy.
+    Json,
+    /// `text/event-stream` with `chunks` data frames separated by `gap_ms`.
+    Sse { chunks: usize, gap_ms: u64 },
+    /// One SSE frame, then silence forever: exercises the idle timeout.
+    Stall,
+    /// Endless SSE frames as fast as backpressure allows: exercises the cap.
+    Flood { chunk_size: usize },
+}
+
+fn full_body(bytes: Bytes) -> TestBody {
+    Full::new(bytes).map_err(|never| match never {}).boxed()
+}
+
+fn sse_body(chunks: Vec<Bytes>, gap: Duration) -> TestBody {
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(8);
+    tokio::spawn(async move {
+        let last = chunks.len().saturating_sub(1);
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                return;
+            }
+            if index < last {
+                tokio::time::sleep(gap).await;
+            }
+        }
+    });
+    StreamBody::new(ReceiverStream::new(rx)).boxed()
+}
+
+fn stall_body(first: Bytes) -> TestBody {
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+    tokio::spawn(async move {
+        if tx.send(Ok(Frame::data(first))).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(30)).await;
+    });
+    StreamBody::new(ReceiverStream::new(rx)).boxed()
+}
+
+fn flood_body(chunk: Bytes) -> TestBody {
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(8);
+    tokio::spawn(async move {
+        loop {
+            if tx.send(Ok(Frame::data(chunk.clone()))).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+    StreamBody::new(ReceiverStream::new(rx)).boxed()
+}
 
 struct MockUpstream {
     addr: SocketAddr,
@@ -44,6 +108,10 @@ impl MockUpstream {
 }
 
 async fn start_upstream(dir: &Path, pq: bool) -> MockUpstream {
+    start_upstream_mode(dir, pq, Mode::Json).await
+}
+
+async fn start_upstream_mode(dir: &Path, pq: bool, mode: Mode) -> MockUpstream {
     let (ca_pem_path, server_config) = build_tls(dir, pq);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -74,12 +142,36 @@ async fn start_upstream(dir: &Path, pq: bool) -> MockUpstream {
                             .map(|collected| collected.to_bytes().to_vec())
                             .unwrap_or_default();
                         bodies.lock().unwrap().push(body);
+
+                        let (content_type, response_body): (&str, TestBody) = match mode {
+                            Mode::Json => {
+                                ("application/json", full_body(Bytes::from_static(JSON_OK)))
+                            }
+                            Mode::Sse { chunks, gap_ms } => (
+                                "text/event-stream",
+                                sse_body(
+                                    (0..chunks)
+                                        .map(|index| {
+                                            Bytes::from(format!("data: {{\"n\":{index}}}\n\n"))
+                                        })
+                                        .collect(),
+                                    Duration::from_millis(gap_ms),
+                                ),
+                            ),
+                            Mode::Stall => (
+                                "text/event-stream",
+                                stall_body(Bytes::from_static(b"data: first\n\n")),
+                            ),
+                            Mode::Flood { chunk_size } => (
+                                "text/event-stream",
+                                flood_body(Bytes::from(vec![b'x'; chunk_size])),
+                            ),
+                        };
+
                         let response = hyper::Response::builder()
                             .status(200)
-                            .header("content-type", "application/json")
-                            .body(Full::new(Bytes::from_static(
-                                br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#,
-                            )))
+                            .header("content-type", content_type)
+                            .body(response_body)
                             .unwrap();
                         Ok::<_, std::convert::Infallible>(response)
                     }
@@ -157,26 +249,41 @@ impl Drop for ProxyGuard {
     }
 }
 
-fn policy_toml(ca_pem: &Path, revoked: &[String]) -> String {
-    let revoked = revoked
+fn quoted_list(items: &[String]) -> String {
+    items
         .iter()
-        .map(|fingerprint| format!("\"{fingerprint}\""))
+        .map(|item| format!("\"{item}\""))
         .collect::<Vec<_>>()
-        .join(", ");
+        .join(", ")
+}
+
+fn policy_toml(ca_pem: &Path, revoked: &[String], extra: &str) -> String {
+    let revoked = quoted_list(revoked);
     format!(
         "schema_version = 1\n\
          allow_classical_fallback = false\n\
          require_ml_dsa = true\n\
          replay_window_secs = 300\n\
          revoked_key_sha3 = [{revoked}]\n\
-         upstream_ca_pem = \"{}\"\n",
+         upstream_ca_pem = \"{}\"\n\
+         {extra}",
         ca_pem.to_string_lossy().replace('\\', "/")
     )
 }
 
 fn start_proxy(dir: &Path, upstream: &MockUpstream, revoked: &[String]) -> ProxyGuard {
+    start_proxy_with(dir, upstream, revoked, "")
+}
+
+fn start_proxy_with(
+    dir: &Path,
+    upstream: &MockUpstream,
+    revoked: &[String],
+    extra: &str,
+) -> ProxyGuard {
+    std::fs::create_dir_all(dir).unwrap();
     let policy_path = dir.join("policy.toml");
-    std::fs::write(&policy_path, policy_toml(&upstream.ca_pem, revoked)).unwrap();
+    std::fs::write(&policy_path, policy_toml(&upstream.ca_pem, revoked, extra)).unwrap();
     let audit_path = dir.join("audit.jsonl");
 
     let mut child = Command::new(BIN)
@@ -257,15 +364,23 @@ fn client() -> Client<hyper_util::client::legacy::connect::HttpConnector, Full<B
     Client::builder(TokioExecutor::new()).build_http()
 }
 
-async fn post(addr: SocketAddr, headers: &[(String, String)], body: &[u8]) -> (StatusCode, String) {
+fn request_builder(
+    addr: SocketAddr,
+    path: &str,
+    headers: &[(String, String)],
+) -> hyper::http::request::Builder {
     let mut builder = Request::builder()
         .method("POST")
-        .uri(format!("http://{addr}/mcp"))
+        .uri(format!("http://{addr}{path}"))
         .header("content-type", "application/json");
     for (name, value) in headers {
         builder = builder.header(name.as_str(), value.as_str());
     }
-    let request = builder
+    builder
+}
+
+async fn post(addr: SocketAddr, headers: &[(String, String)], body: &[u8]) -> (StatusCode, String) {
+    let request = request_builder(addr, "/mcp", headers)
         .body(Full::new(Bytes::copy_from_slice(body)))
         .unwrap();
     let response = client().request(request).await.expect("proxy request");
@@ -274,16 +389,38 @@ async fn post(addr: SocketAddr, headers: &[(String, String)], body: &[u8]) -> (S
     (status, String::from_utf8_lossy(&body).to_string())
 }
 
-async fn get_health(addr: SocketAddr) -> (StatusCode, String) {
+async fn get(addr: SocketAddr, path: &str) -> (StatusCode, String) {
     let request = Request::builder()
         .method("GET")
-        .uri(format!("http://{addr}/healthz"))
+        .uri(format!("http://{addr}{path}"))
         .body(Full::new(Bytes::new()))
         .unwrap();
-    let response = client().request(request).await.expect("health request");
+    let response = client().request(request).await.expect("proxy request");
     let status = response.status();
     let body = response.into_body().collect().await.unwrap().to_bytes();
     (status, String::from_utf8_lossy(&body).to_string())
+}
+
+async fn get_health(addr: SocketAddr) -> (StatusCode, String) {
+    get(addr, "/healthz").await
+}
+
+async fn get_metrics(addr: SocketAddr) -> String {
+    let (status, text) = get(addr, "/metrics").await;
+    assert_eq!(status, StatusCode::OK, "metrics endpoint failed");
+    text
+}
+
+fn metric(text: &str, series: &str) -> u64 {
+    let needle = format!("{series} ");
+    let value = text
+        .lines()
+        .find_map(|line| line.strip_prefix(&needle))
+        .unwrap_or_else(|| panic!("missing metrics series `{series}` in:\n{text}"));
+    value
+        .trim()
+        .parse()
+        .unwrap_or_else(|_| panic!("non-numeric value for `{series}`: {value}"))
 }
 
 fn audit_events(path: &Path) -> Vec<String> {
@@ -293,6 +430,10 @@ fn audit_events(path: &Path) -> Vec<String> {
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter_map(|value| value["event"].as_str().map(str::to_string))
         .collect()
+}
+
+fn audit_text(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
 }
 
 async fn wait_until_audited(path: &Path, expected: usize) {
@@ -330,6 +471,8 @@ async fn test_valid_pqc_and_ml_dsa_passes() {
     let (status, health) = get_health(proxy.addr).await;
     assert_eq!(status, StatusCode::OK);
     assert!(health.contains("require_ml_dsa"));
+    assert!(health.contains("pool_key"));
+    assert!(health.contains("policy_sha3"));
 }
 
 #[tokio::test]
@@ -357,6 +500,19 @@ async fn test_blocks_classical_tls_downgrade() {
         vec!["tls_downgrade_blocked"]
     );
     verify_chain(&proxy.audit_path).unwrap();
+
+    let metrics = get_metrics(proxy.addr).await;
+    assert_eq!(
+        metric(
+            &metrics,
+            "qsentinel_downgrade_blocks_total{reason=\"negotiated_group\"}"
+        ),
+        1
+    );
+    assert_eq!(
+        metric(&metrics, "qsentinel_requests_total{outcome=\"downgrade\"}"),
+        1
+    );
 }
 
 #[tokio::test]
@@ -497,11 +653,384 @@ async fn test_sign_command_emits_verifiable_headers() {
 }
 
 #[tokio::test]
-async fn test_measures_proxy_overhead() {
+async fn test_pool_reuses_verified_connections() {
     let dir = tempfile::tempdir().unwrap();
     let upstream = start_upstream(dir.path(), true).await;
     let keypair = run_keygen(dir.path());
     let proxy = start_proxy(dir.path(), &upstream, &[]);
+
+    for _ in 0..3 {
+        let headers = sign_headers(&keypair, BODY);
+        let (status, response) = post(proxy.addr, &headers, BODY).await;
+        assert_eq!(status, StatusCode::OK, "response: {response}");
+    }
+    assert_eq!(upstream.received().len(), 3);
+
+    let metrics = get_metrics(proxy.addr).await;
+    assert_eq!(
+        metric(&metrics, "qsentinel_requests_total{outcome=\"ok\"}"),
+        3
+    );
+    assert!(
+        metric(&metrics, "qsentinel_upstream_pool_reused_total") >= 2,
+        "expected pooled reuse for sequential requests:\n{metrics}"
+    );
+    verify_chain(&proxy.audit_path).unwrap();
+}
+
+#[tokio::test]
+async fn test_pool_evicts_connection_after_idle_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy_with(dir.path(), &upstream, &[], "idle_timeout_secs = 1\n");
+
+    let headers = sign_headers(&keypair, BODY);
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::OK, "response: {response}");
+
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+
+    let headers = sign_headers(&keypair, BODY);
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::OK, "response: {response}");
+
+    let metrics = get_metrics(proxy.addr).await;
+    assert_eq!(
+        metric(&metrics, "qsentinel_upstream_pool_reused_total"),
+        0,
+        "stale connection was reused:\n{metrics}"
+    );
+    assert_eq!(upstream.received().len(), 2);
+}
+
+#[tokio::test]
+async fn test_streaming_sse_relay_preserves_chunks_and_type() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream_mode(
+        dir.path(),
+        true,
+        Mode::Sse {
+            chunks: 2,
+            gap_ms: 700,
+        },
+    )
+    .await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+
+    let headers = sign_headers(&keypair, BODY);
+    let request = request_builder(proxy.addr, "/mcp", &headers)
+        .body(Full::new(Bytes::copy_from_slice(BODY)))
+        .unwrap();
+
+    let started = Instant::now();
+    let response = client().request(request).await.expect("proxy request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.starts_with("text/event-stream"),
+        "content type was rewritten: {content_type}"
+    );
+
+    let mut body = response.into_body();
+    let mut first_frame_at = None;
+    let mut collected = Vec::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame.expect("stream frame");
+        if let Some(data) = frame.data_ref() {
+            if first_frame_at.is_none() {
+                first_frame_at = Some(started.elapsed());
+            }
+            collected.extend_from_slice(data);
+        }
+    }
+    let elapsed = started.elapsed();
+
+    let first_frame_at = first_frame_at.expect("no streamed frames reached the client");
+    assert!(
+        first_frame_at < Duration::from_millis(400),
+        "first SSE frame was buffered for {first_frame_at:?}"
+    );
+    assert!(
+        elapsed >= Duration::from_millis(600),
+        "stream ended before the second frame was produced: {elapsed:?}"
+    );
+    let text = String::from_utf8_lossy(&collected);
+    assert!(
+        text.contains("data: {\"n\":0}"),
+        "first chunk missing: {text}"
+    );
+    assert!(
+        text.contains("data: {\"n\":1}"),
+        "second chunk missing: {text}"
+    );
+    assert_eq!(upstream.received().len(), 1);
+    verify_chain(&proxy.audit_path).unwrap();
+}
+
+#[tokio::test]
+async fn test_stream_byte_cap_truncates_and_audits() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream_mode(dir.path(), true, Mode::Flood { chunk_size: 64 }).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy_with(dir.path(), &upstream, &[], "max_stream_bytes = 1024\n");
+
+    let headers = sign_headers(&keypair, BODY);
+    let request = request_builder(proxy.addr, "/mcp", &headers)
+        .body(Full::new(Bytes::copy_from_slice(BODY)))
+        .unwrap();
+    let response = client().request(request).await.expect("proxy request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(!body.is_empty(), "no bytes reached the client");
+    assert!(
+        body.len() <= 1024,
+        "stream cap exceeded: {} bytes relayed",
+        body.len()
+    );
+
+    wait_until_audited(&proxy.audit_path, 1).await;
+    assert_eq!(audit_events(&proxy.audit_path), vec!["stream_aborted"]);
+    assert!(
+        audit_text(&proxy.audit_path).contains("reason=max_stream_bytes"),
+        "audit detail missing cap reason: {}",
+        audit_text(&proxy.audit_path)
+    );
+    verify_chain(&proxy.audit_path).unwrap();
+}
+
+#[tokio::test]
+async fn test_stream_idle_timeout_aborts_and_audits() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream_mode(dir.path(), true, Mode::Stall).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy_with(
+        dir.path(),
+        &upstream,
+        &[],
+        "stream_chunk_timeout_secs = 1\n",
+    );
+
+    let headers = sign_headers(&keypair, BODY);
+    let request = request_builder(proxy.addr, "/mcp", &headers)
+        .body(Full::new(Bytes::copy_from_slice(BODY)))
+        .unwrap();
+    let started = Instant::now();
+    let response = client().request(request).await.expect("proxy request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let elapsed = started.elapsed();
+
+    assert_eq!(&body[..], b"data: first\n\n");
+    assert!(
+        elapsed >= Duration::from_millis(700),
+        "idle timeout fired early: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "idle timeout did not abort the stream: {elapsed:?}"
+    );
+
+    wait_until_audited(&proxy.audit_path, 1).await;
+    assert_eq!(audit_events(&proxy.audit_path), vec!["stream_aborted"]);
+    assert!(
+        audit_text(&proxy.audit_path).contains("reason=idle_timeout"),
+        "audit detail missing timeout reason: {}",
+        audit_text(&proxy.audit_path)
+    );
+    verify_chain(&proxy.audit_path).unwrap();
+}
+
+#[tokio::test]
+async fn test_replay_state_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let state_path = dir.path().join("replay.jsonl");
+    let extra = format!(
+        "replay_state_path = \"{}\"\n",
+        state_path.to_string_lossy().replace('\\', "/")
+    );
+
+    let headers = sign_headers(&keypair, BODY);
+    {
+        let proxy = start_proxy_with(dir.path(), &upstream, &[], &extra);
+        let (status, response) = post(proxy.addr, &headers, BODY).await;
+        assert_eq!(status, StatusCode::OK, "response: {response}");
+        assert!(state_path.exists(), "replay state file was not written");
+    }
+
+    let proxy = start_proxy_with(dir.path(), &upstream, &[], &extra);
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "nonce was accepted again after restart: {response}"
+    );
+    assert!(response.contains("nonce_replay"), "response: {response}");
+
+    assert_eq!(upstream.received().len(), 1);
+    wait_until_audited(&proxy.audit_path, 1).await;
+    assert_eq!(audit_events(&proxy.audit_path), vec!["nonce_replay"]);
+    verify_chain(&proxy.audit_path).unwrap();
+}
+
+#[tokio::test]
+async fn test_key_allowlist_and_revocation_precedence() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let trusted = run_keygen(dir.path());
+    let rogue = EnvelopeKeypair::generate();
+
+    let allow_trusted = format!("allowed_key_sha3 = [\"{}\"]\n", trusted.fingerprint_sha3());
+    let first_dir = dir.path().join("allowlist");
+    {
+        let proxy = start_proxy_with(&first_dir, &upstream, &[], &allow_trusted);
+        let headers = sign_headers(&trusted, BODY);
+        let (status, response) = post(proxy.addr, &headers, BODY).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "allowed key was blocked: {response}"
+        );
+
+        let headers = sign_headers(&rogue, BODY);
+        let (status, response) = post(proxy.addr, &headers, BODY).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "response: {response}");
+        assert!(response.contains("key_not_allowed"), "response: {response}");
+
+        wait_until_audited(&proxy.audit_path, 1).await;
+        assert_eq!(audit_events(&proxy.audit_path), vec!["key_not_allowed"]);
+        verify_chain(&proxy.audit_path).unwrap();
+    }
+
+    let precedence = format!(
+        "allowed_key_sha3 = [\"{}\", \"{}\"]\n",
+        trusted.fingerprint_sha3(),
+        rogue.fingerprint_sha3()
+    );
+    let second_dir = dir.path().join("precedence");
+    {
+        let proxy = start_proxy_with(
+            &second_dir,
+            &upstream,
+            &[rogue.fingerprint_sha3()],
+            &precedence,
+        );
+        let headers = sign_headers(&rogue, BODY);
+        let (status, response) = post(proxy.addr, &headers, BODY).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "response: {response}");
+        assert!(
+            response.contains("revoked_key"),
+            "revocation lost to allowlist: {response}"
+        );
+
+        let headers = sign_headers(&trusted, BODY);
+        let (status, response) = post(proxy.addr, &headers, BODY).await;
+        assert_eq!(status, StatusCode::OK, "response: {response}");
+
+        wait_until_audited(&proxy.audit_path, 1).await;
+        assert_eq!(audit_events(&proxy.audit_path), vec!["revoked_key"]);
+        verify_chain(&proxy.audit_path).unwrap();
+    }
+
+    assert_eq!(upstream.received().len(), 2);
+}
+
+#[tokio::test]
+async fn test_metrics_endpoint_counts_outcomes() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+
+    let headers = sign_headers(&keypair, BODY);
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::OK, "response: {response}");
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "response: {response}");
+
+    let metrics = get_metrics(proxy.addr).await;
+    assert_eq!(
+        metric(&metrics, "qsentinel_requests_total{outcome=\"ok\"}"),
+        1
+    );
+    assert_eq!(
+        metric(&metrics, "qsentinel_requests_total{outcome=\"replay\"}"),
+        1
+    );
+    assert_eq!(
+        metric(
+            &metrics,
+            "qsentinel_requests_total{outcome=\"sig_failure\"}"
+        ),
+        0
+    );
+    assert_eq!(metric(&metrics, "qsentinel_replay_blocks_total"), 1);
+    assert_eq!(
+        metric(
+            &metrics,
+            "qsentinel_sig_failures_total{reason=\"invalid_signature\"}"
+        ),
+        0
+    );
+    assert_eq!(metric(&metrics, "qsentinel_upstream_pool_reused_total"), 0);
+    assert!(metrics.contains("# TYPE qsentinel_requests_total counter"));
+}
+
+#[tokio::test]
+async fn test_rejects_oversized_request_before_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy_with(dir.path(), &upstream, &[], "max_body_bytes = 64\n");
+
+    assert!(
+        BODY.len() > 64,
+        "test payload must exceed the configured cap"
+    );
+    let headers = sign_headers(&keypair, BODY);
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(
+        status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "response: {response}"
+    );
+    assert!(response.contains("request_body_rejected"));
+    assert!(
+        response.contains("content_length"),
+        "content-length precheck did not fire: {response}"
+    );
+
+    assert!(upstream.received().is_empty());
+    wait_until_audited(&proxy.audit_path, 1).await;
+    assert_eq!(
+        audit_events(&proxy.audit_path),
+        vec!["request_body_rejected"]
+    );
+    verify_chain(&proxy.audit_path).unwrap();
+}
+
+#[tokio::test]
+async fn test_measures_proxy_overhead() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy_with(dir.path(), &upstream, &[], "idle_timeout_secs = 1\n");
+
+    // First request pays process warm-up plus the full TLS 1.3 +
+    // X25519MLKEM768 handshake.
+    let headers = sign_headers(&keypair, BODY);
+    let started = Instant::now();
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    let first_micros = started.elapsed().as_micros() as u64;
+    assert_eq!(status, StatusCode::OK, "response: {response}");
 
     // Warm the client connection and the proxy process.
     for _ in 0..5 {
@@ -520,12 +1049,21 @@ async fn test_measures_proxy_overhead() {
         assert_eq!(status, StatusCode::OK);
     }
 
+    // Let the pooled connection expire, then pay a fresh handshake on a warm
+    // process: this isolates handshake cost from process start-up cost.
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    let headers = sign_headers(&keypair, BODY);
+    let started = Instant::now();
+    let (status, _) = post(proxy.addr, &headers, BODY).await;
+    let reconnect_micros = started.elapsed().as_micros() as u64;
+    assert_eq!(status, StatusCode::OK);
+
     micros.sort_unstable();
     let median = micros[samples / 2];
     let p95 = micros[(samples * 95 / 100).min(samples - 1)];
     let max = *micros.last().unwrap();
     println!(
-        "proxy round trip (signed request, fresh TLS upstream conn): median={median} us p95={p95} us max={max} us over {samples} requests"
+        "proxy round trip (signed request): first(cold process+PQC TLS)={first_micros} us; fresh TLS on warm process={reconnect_micros} us; pooled median={median} us p95={p95} us max={max} us over {samples} requests"
     );
     assert!(
         median < 500_000,

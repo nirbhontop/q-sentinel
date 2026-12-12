@@ -27,6 +27,30 @@ pub const OVERRIDE_PREFIX: &str = "x-qsentinel-override-";
 /// Largest replay window accepted by the loader (7 days).
 pub const MAX_REPLAY_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
+fn default_max_replay_entries() -> usize {
+    100_000
+}
+
+fn default_max_body_bytes() -> usize {
+    2 * 1024 * 1024
+}
+
+fn default_max_stream_bytes() -> usize {
+    8 * 1024 * 1024
+}
+
+fn default_stream_chunk_timeout_secs() -> u64 {
+    15
+}
+
+fn default_max_idle_per_host() -> usize {
+    8
+}
+
+fn default_idle_timeout_secs() -> u64 {
+    60
+}
+
 #[derive(Debug, Error)]
 pub enum PolicyError {
     #[error("failed to read policy file {path}: {source}")]
@@ -54,6 +78,31 @@ pub struct Policy {
     replay_window_secs: u64,
     #[serde(default)]
     revoked_key_sha3: Vec<String>,
+    /// Empty means any non-revoked ML-DSA-65 key is accepted. Non-empty turns
+    /// the proxy into an allowlist verifier. Revocation always wins.
+    #[serde(default)]
+    allowed_key_sha3: Vec<String>,
+    /// Hard ceiling on in-memory nonce records.
+    #[serde(default = "default_max_replay_entries")]
+    max_replay_entries: usize,
+    /// Optional JSONL WAL that survives restarts.
+    #[serde(default)]
+    replay_state_path: Option<PathBuf>,
+    /// Maximum buffered request or non-streaming response body.
+    #[serde(default = "default_max_body_bytes")]
+    max_body_bytes: usize,
+    /// Maximum bytes relayed for one streaming response.
+    #[serde(default = "default_max_stream_bytes")]
+    max_stream_bytes: usize,
+    /// Maximum idle gap between two streaming chunks.
+    #[serde(default = "default_stream_chunk_timeout_secs")]
+    stream_chunk_timeout_secs: u64,
+    /// Idle upstream connections kept per authority + policy digest.
+    #[serde(default = "default_max_idle_per_host")]
+    max_idle_per_host: usize,
+    /// Age after which an idle pooled connection is evicted.
+    #[serde(default = "default_idle_timeout_secs")]
+    idle_timeout_secs: u64,
     /// Optional PEM bundle trusted in addition to the Mozilla roots. This lets
     /// an operator pin a private upstream CA without weakening verification.
     #[serde(default)]
@@ -104,18 +153,64 @@ impl Policy {
 
         let mut normalized = Vec::with_capacity(self.revoked_key_sha3.len());
         for entry in &self.revoked_key_sha3 {
-            let value = entry.trim().to_ascii_lowercase();
-            let valid = value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
-            if !valid {
-                return Err(PolicyError::Invalid(format!(
-                    "revoked_key_sha3 entry `{entry}` is not a 64-character hex SHA3-256 digest"
-                )));
-            }
+            let value = normalize_fingerprint(entry, "revoked_key_sha3")?;
             if !normalized.contains(&value) {
                 normalized.push(value);
             }
         }
         self.revoked_key_sha3 = normalized;
+
+        let mut allowed = Vec::with_capacity(self.allowed_key_sha3.len());
+        for entry in &self.allowed_key_sha3 {
+            let value = normalize_fingerprint(entry, "allowed_key_sha3")?;
+            if !allowed.contains(&value) {
+                allowed.push(value);
+            }
+        }
+        self.allowed_key_sha3 = allowed;
+
+        if self.max_replay_entries == 0 {
+            return Err(PolicyError::Invalid(
+                "max_replay_entries must be greater than zero".into(),
+            ));
+        }
+        if self.max_replay_entries > 10_000_000 {
+            return Err(PolicyError::Invalid(
+                "max_replay_entries exceeds the maximum of 10000000".into(),
+            ));
+        }
+        if self.max_body_bytes == 0 || self.max_body_bytes > 64 * 1024 * 1024 {
+            return Err(PolicyError::Invalid(
+                "max_body_bytes must be between 1 and 67108864".into(),
+            ));
+        }
+        if self.max_stream_bytes == 0 || self.max_stream_bytes > 1024 * 1024 * 1024 {
+            return Err(PolicyError::Invalid(
+                "max_stream_bytes must be between 1 and 1073741824".into(),
+            ));
+        }
+        if self.stream_chunk_timeout_secs == 0 || self.stream_chunk_timeout_secs > 300 {
+            return Err(PolicyError::Invalid(
+                "stream_chunk_timeout_secs must be between 1 and 300".into(),
+            ));
+        }
+        if self.max_idle_per_host > 64 {
+            return Err(PolicyError::Invalid(
+                "max_idle_per_host must not exceed 64".into(),
+            ));
+        }
+        if self.idle_timeout_secs == 0 || self.idle_timeout_secs > 3600 {
+            return Err(PolicyError::Invalid(
+                "idle_timeout_secs must be between 1 and 3600".into(),
+            ));
+        }
+        if let Some(path) = &self.replay_state_path {
+            if path.as_os_str().is_empty() {
+                return Err(PolicyError::Invalid(
+                    "replay_state_path must not be an empty path".into(),
+                ));
+            }
+        }
 
         if let Some(ca) = &self.upstream_ca_pem {
             if ca.as_os_str().is_empty() {
@@ -147,6 +242,38 @@ impl Policy {
         &self.revoked_key_sha3
     }
 
+    pub fn allowed_key_sha3(&self) -> &[String] {
+        &self.allowed_key_sha3
+    }
+
+    pub fn max_replay_entries(&self) -> usize {
+        self.max_replay_entries
+    }
+
+    pub fn replay_state_path(&self) -> Option<&Path> {
+        self.replay_state_path.as_deref()
+    }
+
+    pub fn max_body_bytes(&self) -> usize {
+        self.max_body_bytes
+    }
+
+    pub fn max_stream_bytes(&self) -> usize {
+        self.max_stream_bytes
+    }
+
+    pub fn stream_chunk_timeout_secs(&self) -> u64 {
+        self.stream_chunk_timeout_secs
+    }
+
+    pub fn max_idle_per_host(&self) -> usize {
+        self.max_idle_per_host
+    }
+
+    pub fn idle_timeout_secs(&self) -> u64 {
+        self.idle_timeout_secs
+    }
+
     pub fn upstream_ca_pem(&self) -> Option<&Path> {
         self.upstream_ca_pem.as_deref()
     }
@@ -160,17 +287,53 @@ impl Policy {
     /// The fingerprint itself is public data; constant-time comparison keeps
     /// the check uniform and cheap.
     pub fn is_revoked(&self, fingerprint_sha3: &str) -> bool {
-        let candidate = fingerprint_sha3.trim().to_ascii_lowercase();
-        if candidate.len() != 64 {
+        let Some(candidate) = candidate_fingerprint(fingerprint_sha3) else {
+            return false;
+        };
+        self.contains_fingerprint(&self.revoked_key_sha3, &candidate)
+    }
+
+    /// Revocation takes precedence. An empty allowlist accepts any key that is
+    /// not revoked; a non-empty allowlist accepts only listed, non-revoked keys.
+    pub fn is_key_allowed(&self, fingerprint_sha3: &str) -> bool {
+        if self.is_revoked(fingerprint_sha3) {
             return false;
         }
-        let candidate = candidate.as_bytes();
-        let mut revoked = 0u8;
-        for entry in &self.revoked_key_sha3 {
-            revoked |= u8::from(entry.as_bytes().ct_eq(candidate).unwrap_u8() == 1);
+        if self.allowed_key_sha3.is_empty() {
+            return true;
         }
-        revoked == 1
+        let Some(candidate) = candidate_fingerprint(fingerprint_sha3) else {
+            return false;
+        };
+        self.contains_fingerprint(&self.allowed_key_sha3, &candidate)
     }
+
+    fn contains_fingerprint(&self, list: &[String], candidate: &[u8]) -> bool {
+        let mut found = 0u8;
+        for entry in list {
+            found |= u8::from(entry.as_bytes().ct_eq(candidate).unwrap_u8() == 1);
+        }
+        found == 1
+    }
+}
+
+fn normalize_fingerprint(entry: &str, field: &str) -> Result<String, PolicyError> {
+    let value = entry.trim().to_ascii_lowercase();
+    let valid = value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
+    if !valid {
+        return Err(PolicyError::Invalid(format!(
+            "{field} entry `{entry}` is not a 64-character hex SHA3-256 digest"
+        )));
+    }
+    Ok(value)
+}
+
+fn candidate_fingerprint(fingerprint_sha3: &str) -> Option<Vec<u8>> {
+    let candidate = fingerprint_sha3.trim().to_ascii_lowercase();
+    if candidate.len() != 64 {
+        return None;
+    }
+    Some(candidate.into_bytes())
 }
 
 /// True when a header name is a policy-override attempt.
@@ -214,7 +377,15 @@ revoked_key_sha3 = []
         assert_eq!(policy.replay_window_secs(), 300);
         assert_eq!(policy.sha3_hex().len(), 64);
         assert!(policy.revoked_key_sha3().is_empty());
+        assert!(policy.allowed_key_sha3().is_empty());
+        assert!(policy.replay_state_path().is_none());
         assert!(policy.upstream_ca_pem().is_none());
+        assert_eq!(policy.max_replay_entries(), 100_000);
+        assert_eq!(policy.max_body_bytes(), 2 * 1024 * 1024);
+        assert_eq!(policy.max_stream_bytes(), 8 * 1024 * 1024);
+        assert_eq!(policy.stream_chunk_timeout_secs(), 15);
+        assert_eq!(policy.max_idle_per_host(), 8);
+        assert_eq!(policy.idle_timeout_secs(), 60);
     }
 
     #[test]
@@ -283,5 +454,68 @@ revoked_key_sha3 = []
             HeaderValue::from_static("7"),
         );
         assert!(find_policy_override(&headers).is_none());
+    }
+
+    #[test]
+    fn allowlist_rotation_and_revocation_precedence() {
+        let allowed = "aa".repeat(32);
+        let revoked = "bb".repeat(32);
+        let outsider = "cc".repeat(32);
+        let base = VALID.replace("revoked_key_sha3 = []\n", "");
+        let text = format!(
+            "{base}\nallowed_key_sha3 = [\"{allowed}\", \"{revoked}\"]\nrevoked_key_sha3 = [\"{revoked}\"]\n"
+        );
+        let policy = Policy::parse(&text).unwrap();
+        assert!(policy.is_key_allowed(&allowed));
+        assert!(!policy.is_key_allowed(&revoked));
+        assert!(policy.is_revoked(&revoked));
+        assert!(!policy.is_key_allowed(&outsider));
+    }
+
+    #[test]
+    fn empty_allowlist_accepts_any_non_revoked_key() {
+        let policy = Policy::parse(VALID).unwrap();
+        assert!(policy.is_key_allowed(&"dd".repeat(32)));
+        let revoked = "ee".repeat(32);
+        let base = VALID.replace("revoked_key_sha3 = []\n", "");
+        let text = format!("{base}\nrevoked_key_sha3 = [\"{revoked}\"]\n");
+        let policy = Policy::parse(&text).unwrap();
+        assert!(!policy.is_key_allowed(&revoked));
+    }
+
+    #[test]
+    fn new_capacity_and_stream_fields_are_bounded() {
+        for (field, value) in [
+            ("max_replay_entries", "0"),
+            ("max_body_bytes", "0"),
+            ("max_stream_bytes", "0"),
+            ("stream_chunk_timeout_secs", "0"),
+            ("idle_timeout_secs", "0"),
+            ("max_idle_per_host", "65"),
+        ] {
+            let text = format!("{VALID}\n{field} = {value}\n");
+            assert!(Policy::parse(&text).is_err(), "{field} = {value} accepted");
+        }
+        let text = format!("{VALID}\nreplay_state_path = \"replay.jsonl\"\n");
+        let policy = Policy::parse(&text).unwrap();
+        assert_eq!(
+            policy.replay_state_path().unwrap().to_string_lossy(),
+            "replay.jsonl"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_allowlist_entries() {
+        let bad = format!("{VALID}\nallowed_key_sha3 = [\"nothex\"]\n");
+        assert!(Policy::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn shipped_example_policy_parses() {
+        let policy = Policy::parse(include_str!("../policy.example.toml")).unwrap();
+        assert!(!policy.allow_classical_fallback());
+        assert!(policy.require_ml_dsa());
+        assert!(policy.allowed_key_sha3().is_empty());
+        assert!(policy.revoked_key_sha3().is_empty());
     }
 }

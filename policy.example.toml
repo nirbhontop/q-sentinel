@@ -1,7 +1,7 @@
 # q-sentinel policy. Loaded once at startup; never mutable at runtime.
 schema_version = 1
 
-# When false, the upstream TLS handshake must negotiate X25519MLKEM768.
+# When false, every new upstream TLS handshake must negotiate X25519MLKEM768.
 allow_classical_fallback = false
 
 # When true, every POST must carry a valid ML-DSA-65 envelope.
@@ -11,7 +11,31 @@ require_ml_dsa = true
 replay_window_secs = 300
 
 # SHA3-256 fingerprints of revoked ML-DSA-65 public keys, lowercase hex.
+# Revocation always wins over allowed_key_sha3.
 revoked_key_sha3 = []
+
+# Optional allowlist of trusted SHA3-256 public-key fingerprints.
+# Empty = any non-revoked key is accepted.
+# allowed_key_sha3 = []
+
+# Hard ceiling on in-memory nonce records. When full, new nonces are refused.
+max_replay_entries = 100000
+
+# Optional JSONL WAL that preserves replay protection across restarts.
+# Relative paths resolve against the proxy's working directory.
+# replay_state_path = "state/replay.jsonl"
+
+# Maximum buffered request body and non-streaming response body, in bytes.
+max_body_bytes = 2097152
+
+# Byte ceiling for one streaming/SSE response, and the maximum idle gap
+# between two chunks before the relay is aborted and audited.
+max_stream_bytes = 8388608
+stream_chunk_timeout_secs = 15
+
+# Bounded idle upstream connection pool per authority + policy digest.
+max_idle_per_host = 8
+idle_timeout_secs = 60
 
 # Optional PEM bundle added to the Mozilla trust roots for the upstream.
 # upstream_ca_pem = "certs/private-ca.pem"

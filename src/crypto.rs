@@ -16,6 +16,7 @@
 //! checks use constant-time comparison.
 
 use std::collections::HashMap;
+use std::io::{BufRead, Write};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,6 +26,7 @@ use ml_dsa::{
 };
 use rand::rngs::OsRng;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use thiserror::Error;
 
@@ -198,18 +200,49 @@ pub enum ReplayError {
     CacheExhausted,
     #[error("nonce cache lock is poisoned")]
     Poisoned,
+    #[error("replay state error: {0}")]
+    Persistence(String),
 }
 
-/// Thread-safe, bounded nonce cache.
+impl From<std::io::Error> for ReplayError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Persistence(error.to_string())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedNonce {
+    nonce: String,
+    expires_at_unix: u64,
+}
+
+struct Wal {
+    path: std::path::PathBuf,
+    file: std::fs::File,
+    lines: usize,
+}
+
+struct ReplayState {
+    seen: HashMap<[u8; NONCE_LEN], u64>,
+    wal: Option<Wal>,
+}
+
+/// Thread-safe, bounded nonce cache with an optional crash-safe WAL.
 ///
 /// A nonce is remembered for twice the replay window from the moment it is
 /// accepted: a fresh timestamp may be up to `window` seconds in the future, so
 /// a signed request using this nonce can remain timestamp-valid for at most
 /// `window` more seconds after now.
+///
+/// The in-memory map never exceeds `max_entries`; a flood is rejected with
+/// `CacheExhausted` instead of silently evicting live replay evidence. When a
+/// state path is configured, every accepted nonce is appended to a JSONL WAL
+/// and flushed, the WAL is compacted atomically on startup and whenever it
+/// grows past twice the capacity, and expired records are pruned at load.
 pub struct ReplayGuard {
     window_secs: u64,
     max_entries: usize,
-    seen: Mutex<HashMap<[u8; NONCE_LEN], u64>>,
+    state: Mutex<ReplayState>,
 }
 
 impl ReplayGuard {
@@ -217,8 +250,89 @@ impl ReplayGuard {
         Self {
             window_secs: window_secs.max(1),
             max_entries: max_entries.max(1),
-            seen: Mutex::new(HashMap::new()),
+            state: Mutex::new(ReplayState {
+                seen: HashMap::new(),
+                wal: None,
+            }),
         }
+    }
+
+    /// Open a guard, optionally restoring from a JSONL state file. A malformed
+    /// or oversized state file is a startup error: fail closed.
+    pub fn open(
+        window_secs: u64,
+        max_entries: usize,
+        state_path: Option<&std::path::Path>,
+    ) -> Result<Self, ReplayError> {
+        let window_secs = window_secs.max(1);
+        let max_entries = max_entries.max(1);
+        let mut seen = HashMap::new();
+        let mut wal = None;
+
+        if let Some(path) = state_path {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let now = unix_now();
+            if path.exists() {
+                let file = std::fs::File::open(path)?;
+                for (index, line) in std::io::BufReader::new(file).lines().enumerate() {
+                    let line = line?;
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    let record: PersistedNonce = serde_json::from_str(&line).map_err(|error| {
+                        ReplayError::Persistence(format!(
+                            "malformed replay state at line {}: {error}",
+                            index + 1
+                        ))
+                    })?;
+                    let bytes = hex::decode(&record.nonce).map_err(|_| {
+                        ReplayError::Persistence(format!(
+                            "invalid nonce in replay state at line {}",
+                            index + 1
+                        ))
+                    })?;
+                    let nonce: [u8; NONCE_LEN] = bytes.try_into().map_err(|_| {
+                        ReplayError::Persistence(format!(
+                            "wrong nonce length in replay state at line {}",
+                            index + 1
+                        ))
+                    })?;
+                    if record.expires_at_unix > now {
+                        seen.entry(nonce)
+                            .and_modify(|expires: &mut u64| {
+                                *expires = (*expires).max(record.expires_at_unix);
+                            })
+                            .or_insert(record.expires_at_unix);
+                    }
+                }
+            }
+            if seen.len() > max_entries {
+                return Err(ReplayError::Persistence(format!(
+                    "replay state holds {} live entries, exceeding max_replay_entries {max_entries}",
+                    seen.len()
+                )));
+            }
+            rewrite_state(path, &seen)?;
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?;
+            wal = Some(Wal {
+                path: path.to_path_buf(),
+                file,
+                lines: seen.len(),
+            });
+        }
+
+        Ok(Self {
+            window_secs,
+            max_entries,
+            state: Mutex::new(ReplayState { seen, wal }),
+        })
     }
 
     pub fn window_secs(&self) -> u64 {
@@ -233,27 +347,77 @@ impl ReplayGuard {
     /// Record a nonce after the signature has been verified. Duplicates and
     /// overflow are rejected; pruning keeps the map bounded under load.
     pub fn record_nonce(&self, nonce: [u8; NONCE_LEN], now: u64) -> Result<(), ReplayError> {
-        let mut seen = self.seen.lock().map_err(|_| ReplayError::Poisoned)?;
-        seen.retain(|_, expires_at| *expires_at > now);
+        let mut state = self.state.lock().map_err(|_| ReplayError::Poisoned)?;
+        state.seen.retain(|_, expires_at| *expires_at > now);
 
-        if seen.contains_key(&nonce) {
+        if state.seen.contains_key(&nonce) {
             return Err(ReplayError::DuplicateNonce);
         }
-        if seen.len() >= self.max_entries {
+        if state.seen.len() >= self.max_entries {
             return Err(ReplayError::CacheExhausted);
         }
         let expires_at = now.saturating_add(self.window_secs.saturating_mul(2));
-        seen.insert(nonce, expires_at);
+        state.seen.insert(nonce, expires_at);
+
+        let ReplayState { seen, wal } = &mut *state;
+        if let Some(wal) = wal.as_mut() {
+            let record = PersistedNonce {
+                nonce: hex::encode(nonce),
+                expires_at_unix: expires_at,
+            };
+            let mut line = serde_json::to_string(&record).map_err(|error| {
+                ReplayError::Persistence(format!("could not encode replay record: {error}"))
+            })?;
+            line.push('\n');
+            wal.file.write_all(line.as_bytes())?;
+            wal.file.flush()?;
+            wal.lines = wal.lines.saturating_add(1);
+
+            if wal.lines > self.max_entries.saturating_mul(2) {
+                rewrite_state(&wal.path, seen)?;
+                wal.file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&wal.path)?;
+                wal.lines = seen.len();
+            }
+        }
         Ok(())
     }
 
     pub fn len(&self) -> usize {
-        self.seen.lock().map(|seen| seen.len()).unwrap_or(0)
+        self.state.lock().map(|state| state.seen.len()).unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+fn rewrite_state(
+    path: &std::path::Path,
+    seen: &HashMap<[u8; NONCE_LEN], u64>,
+) -> Result<(), ReplayError> {
+    let tmp = path.with_extension("tmp");
+    {
+        let file = std::fs::File::create(&tmp)?;
+        let mut writer = std::io::BufWriter::new(file);
+        for (nonce, expires_at) in seen {
+            let record = PersistedNonce {
+                nonce: hex::encode(nonce),
+                expires_at_unix: *expires_at,
+            };
+            let line = serde_json::to_string(&record).map_err(|error| {
+                ReplayError::Persistence(format!("could not encode replay record: {error}"))
+            })?;
+            writer.write_all(line.as_bytes())?;
+            writer.write_all(b"\n")?;
+        }
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -355,6 +519,49 @@ mod tests {
         // At t = 121 the entries from t = 100 expired (100 + 2*10 < 121).
         guard.record_nonce([3u8; NONCE_LEN], 121).unwrap();
         assert_eq!(guard.len(), 1);
+    }
+
+    #[test]
+    fn replay_state_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.jsonl");
+        let nonce = [7u8; NONCE_LEN];
+        {
+            let guard = ReplayGuard::open(300, 100, Some(&path)).unwrap();
+            guard.record_nonce(nonce, unix_now()).unwrap();
+        }
+        assert!(path.exists());
+        let reopened = ReplayGuard::open(300, 100, Some(&path)).unwrap();
+        assert_eq!(
+            reopened.record_nonce(nonce, unix_now()),
+            Err(ReplayError::DuplicateNonce)
+        );
+    }
+
+    #[test]
+    fn replay_state_prunes_expired_records_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.jsonl");
+        let nonce = [9u8; NONCE_LEN];
+        {
+            let guard = ReplayGuard::open(1, 100, Some(&path)).unwrap();
+            // Far in the past: expiry is 1_002, long before the real clock.
+            guard.record_nonce(nonce, 1_000).unwrap();
+        }
+        let reopened = ReplayGuard::open(1, 100, Some(&path)).unwrap();
+        assert_eq!(reopened.len(), 0);
+        reopened.record_nonce(nonce, unix_now()).unwrap();
+    }
+
+    #[test]
+    fn malformed_replay_state_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.jsonl");
+        std::fs::write(&path, "not json\n").unwrap();
+        assert!(matches!(
+            ReplayGuard::open(300, 100, Some(&path)),
+            Err(ReplayError::Persistence(_))
+        ));
     }
 
     #[test]
