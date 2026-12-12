@@ -58,7 +58,7 @@ pub const REQUIRED_PQC_GROUP: &str = "X25519MLKEM768";
 /// Backpressure buffer for relayed streaming chunks.
 pub const STREAM_CHANNEL_CAPACITY: usize = 16;
 
-const OUTCOMES: [&str; 9] = [
+const OUTCOMES: [&str; 10] = [
     "ok",
     "policy_override",
     "sig_failure",
@@ -68,6 +68,7 @@ const OUTCOMES: [&str; 9] = [
     "upstream_error",
     "body_too_large",
     "method_not_allowed",
+    "replay_error",
 ];
 
 const SIG_REASONS: [&str; 6] = [
@@ -78,6 +79,8 @@ const SIG_REASONS: [&str; 6] = [
     "revoked_key",
     "key_not_allowed",
 ];
+
+const REPLAY_ERROR_REASONS: [&str; 3] = ["cache_exhausted", "persistence", "poisoned"];
 
 #[derive(Debug, Error)]
 pub enum ProxyError {
@@ -114,6 +117,7 @@ enum Outcome {
     UpstreamError = 6,
     BodyTooLarge = 7,
     MethodNotAllowed = 8,
+    ReplayError = 9,
 }
 
 #[derive(Clone, Copy)]
@@ -126,10 +130,18 @@ enum SigReason {
     KeyNotAllowed = 5,
 }
 
+#[derive(Clone, Copy)]
+enum ReplayReason {
+    CacheExhausted = 0,
+    Persistence = 1,
+    Poisoned = 2,
+}
+
 #[derive(Default)]
 struct Metrics {
     outcomes: [AtomicU64; OUTCOMES.len()],
     sig_reasons: [AtomicU64; SIG_REASONS.len()],
+    replay_errors: [AtomicU64; REPLAY_ERROR_REASONS.len()],
     downgrade_blocks: AtomicU64,
     replay_blocks: AtomicU64,
     pool_reused: AtomicU64,
@@ -150,6 +162,10 @@ impl Metrics {
 
     fn inc_replay(&self) {
         self.replay_blocks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn inc_replay_error(&self, reason: ReplayReason) {
+        self.replay_errors[reason as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     fn inc_reused(&self) {
@@ -192,6 +208,15 @@ impl Metrics {
             "qsentinel_replay_blocks_total {}",
             self.replay_blocks.load(Ordering::Relaxed)
         );
+        out.push_str("# HELP qsentinel_replay_errors_total Replay cache and persistence errors.\n");
+        out.push_str("# TYPE qsentinel_replay_errors_total counter\n");
+        for (index, label) in REPLAY_ERROR_REASONS.iter().enumerate() {
+            let _ = writeln!(
+                out,
+                "qsentinel_replay_errors_total{{reason=\"{label}\"}} {}",
+                self.replay_errors[index].load(Ordering::Relaxed)
+            );
+        }
         out.push_str(
             "# HELP qsentinel_upstream_pool_reused_total Requests served on pooled connections.\n",
         );
@@ -586,13 +611,7 @@ async fn proxy_handler(
         if let Err(failure) = verify_envelope(&state, &parts.headers, &body) {
             let (event, detail) = failure.audit_fields();
             failure.record(&state.metrics);
-            return block(
-                &state,
-                StatusCode::FORBIDDEN,
-                failure.outcome(),
-                event,
-                &detail,
-            );
+            return block(&state, failure.status(), failure.outcome(), event, &detail);
         }
     }
 
@@ -631,12 +650,17 @@ async fn proxy_handler(
 enum EnvelopeFailure {
     MissingHeader(&'static str),
     MalformedHeader(&'static str),
-    StaleTimestamp { skew_secs: u64 },
+    StaleTimestamp {
+        skew_secs: u64,
+    },
     RevokedKey(String),
     KeyNotAllowed(String),
     InvalidSignature,
     Replay,
-    ReplayState(String),
+    ReplayState {
+        reason: ReplayReason,
+        detail: String,
+    },
 }
 
 impl EnvelopeFailure {
@@ -656,7 +680,13 @@ impl EnvelopeFailure {
                 "algorithm=ml-dsa-65".to_string(),
             ),
             Self::Replay => ("nonce_replay", "duplicate_nonce".to_string()),
-            Self::ReplayState(detail) => ("replay_state_error", detail.clone()),
+            Self::ReplayState { reason, detail } => (
+                "replay_state_error",
+                format!(
+                    "reason={} detail={detail}",
+                    REPLAY_ERROR_REASONS[*reason as usize]
+                ),
+            ),
         }
     }
 
@@ -664,7 +694,15 @@ impl EnvelopeFailure {
         match self {
             Self::RevokedKey(_) => Outcome::Revoked,
             Self::Replay => Outcome::Replay,
+            Self::ReplayState { .. } => Outcome::ReplayError,
             _ => Outcome::SigFailure,
+        }
+    }
+
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::ReplayState { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            _ => StatusCode::FORBIDDEN,
         }
     }
 
@@ -677,7 +715,7 @@ impl EnvelopeFailure {
             Self::KeyNotAllowed(_) => metrics.inc_sig(SigReason::KeyNotAllowed),
             Self::InvalidSignature => metrics.inc_sig(SigReason::InvalidSignature),
             Self::Replay => metrics.inc_replay(),
-            Self::ReplayState(_) => {}
+            Self::ReplayState { reason, .. } => metrics.inc_replay_error(*reason),
         }
     }
 }
@@ -742,15 +780,18 @@ fn verify_envelope(
         .record_nonce(nonce, now)
         .map_err(|error| match error {
             ReplayError::DuplicateNonce => EnvelopeFailure::Replay,
-            ReplayError::CacheExhausted => {
-                EnvelopeFailure::ReplayState("reason=nonce_cache_exhausted".to_string())
-            }
-            ReplayError::Poisoned => {
-                EnvelopeFailure::ReplayState("reason=cache_lock_poisoned".to_string())
-            }
-            ReplayError::Persistence(detail) => {
-                EnvelopeFailure::ReplayState(format!("reason=persistence detail={detail}"))
-            }
+            ReplayError::CacheExhausted => EnvelopeFailure::ReplayState {
+                reason: ReplayReason::CacheExhausted,
+                detail: "cache is full".to_string(),
+            },
+            ReplayError::Poisoned => EnvelopeFailure::ReplayState {
+                reason: ReplayReason::Poisoned,
+                detail: "cache lock is poisoned".to_string(),
+            },
+            ReplayError::Persistence(detail) => EnvelopeFailure::ReplayState {
+                reason: ReplayReason::Persistence,
+                detail,
+            },
         })?;
 
     Ok(())
@@ -836,16 +877,11 @@ async fn upstream_connection(state: &ProxyState) -> Result<(PooledConn, bool), F
     Ok((establish(state).await?, false))
 }
 
-async fn forward(
+fn build_upstream_request(
     state: &ProxyState,
     parts: &axum::http::request::Parts,
-    body: Bytes,
-) -> Result<Response<Body>, ForwardFailure> {
-    let (mut conn, reused) = upstream_connection(state).await?;
-    if reused {
-        state.metrics.inc_reused();
-    }
-
+    body: &Bytes,
+) -> Result<Request<Full<Bytes>>, ForwardFailure> {
     let target = state.upstream.request_path(&parts.uri);
     let uri: Uri = target
         .parse()
@@ -873,14 +909,44 @@ async fn forward(
         );
     }
 
-    let request = builder
-        .body(Full::new(body))
-        .map_err(|_| ForwardFailure::Transport("request_build_failed".to_string()))?;
+    builder
+        .body(Full::new(body.clone()))
+        .map_err(|_| ForwardFailure::Transport("request_build_failed".to_string()))
+}
 
-    let response = conn.sender.send_request(request).await.map_err(|error| {
-        eprintln!("q-sentinel: upstream request failed: {error}");
-        ForwardFailure::Transport("upstream_request_failed".to_string())
-    })?;
+async fn forward(
+    state: &ProxyState,
+    parts: &axum::http::request::Parts,
+    body: Bytes,
+) -> Result<Response<Body>, ForwardFailure> {
+    let (mut conn, reused) = upstream_connection(state).await?;
+    if reused {
+        state.metrics.inc_reused();
+    }
+
+    let request = build_upstream_request(state, parts, &body)?;
+    let (response, conn) = match conn.sender.send_request(request).await {
+        Ok(response) => (response, conn),
+        Err(error) => {
+            eprintln!("q-sentinel: upstream request failed on pooled connection: {error}");
+            if !reused {
+                return Err(ForwardFailure::Transport(
+                    "upstream_request_failed".to_string(),
+                ));
+            }
+            // A peer may close an idle pooled socket between our readiness
+            // check and the write. One retry on a freshly verified connection
+            // removes that race without retrying a fresh-connection failure.
+            drop(conn);
+            let mut fresh = establish(state).await?;
+            let retry = build_upstream_request(state, parts, &body)?;
+            let response = fresh.sender.send_request(retry).await.map_err(|error| {
+                eprintln!("q-sentinel: upstream retry on fresh connection failed: {error}");
+                ForwardFailure::Transport("upstream_retry_failed".to_string())
+            })?;
+            (response, fresh)
+        }
+    };
 
     let status = response.status();
     let upstream_headers = response.headers().clone();
@@ -946,7 +1012,7 @@ fn streaming_response(
                         &audit,
                         "stream_aborted",
                         &format!(
-                            "reason=idle_timeout timeout_secs={}",
+                            "reason=chunk_timeout timeout_secs={}",
                             chunk_timeout.as_secs()
                         ),
                     );
@@ -970,7 +1036,7 @@ fn streaming_response(
                         record_audit(
                             &audit,
                             "stream_aborted",
-                            &format!("reason=max_stream_bytes limit={limit}"),
+                            &format!("reason=byte_cap limit={limit}"),
                         );
                         break;
                     }
@@ -1131,6 +1197,7 @@ mod tests {
         metrics.inc_reused();
         metrics.inc_downgrade();
         metrics.inc_sig(SigReason::InvalidSignature);
+        metrics.inc_replay_error(ReplayReason::CacheExhausted);
         let first = metrics.render();
         let second = metrics.render();
         assert_eq!(first, second);
@@ -1141,6 +1208,9 @@ mod tests {
             "qsentinel_sig_failures_total{reason=\"invalid_signature\"} 1",
             "qsentinel_sig_failures_total{reason=\"key_not_allowed\"} 0",
             "qsentinel_replay_blocks_total 1",
+            "qsentinel_replay_errors_total{reason=\"cache_exhausted\"} 1",
+            "qsentinel_replay_errors_total{reason=\"persistence\"} 0",
+            "qsentinel_replay_errors_total{reason=\"poisoned\"} 0",
             "qsentinel_upstream_pool_reused_total 1",
         ] {
             assert!(first.contains(line), "missing metrics line: {line}");

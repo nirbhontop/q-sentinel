@@ -10,6 +10,7 @@ use std::io::{BufRead, BufReader};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -49,6 +50,9 @@ enum Mode {
     Stall,
     /// Endless SSE frames as fast as backpressure allows: exercises the cap.
     Flood { chunk_size: usize },
+    /// Serve the first request on a connection, then abort the socket on the
+    /// second request without writing a response. Exercises the pool retry.
+    CloseOnSecond,
 }
 
 fn full_body(bytes: Bytes) -> TestBody {
@@ -95,6 +99,20 @@ fn flood_body(chunk: Bytes) -> TestBody {
     StreamBody::new(ReceiverStream::new(rx)).boxed()
 }
 
+/// A body with an unknown size hint: hyper emits it with chunked encoding and
+/// no `Content-Length`, which is exactly what the proxy must cap independently.
+fn chunked_body(chunks: Vec<Bytes>) -> TestBody {
+    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+    tokio::spawn(async move {
+        for chunk in chunks {
+            if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                return;
+            }
+        }
+    });
+    StreamBody::new(ReceiverStream::new(rx)).boxed()
+}
+
 struct MockUpstream {
     addr: SocketAddr,
     ca_pem: PathBuf,
@@ -132,8 +150,13 @@ async fn start_upstream_mode(dir: &Path, pq: bool, mode: Mode) -> MockUpstream {
                     return;
                 };
                 let io = TokioIo::new(tls);
+                // Per-connection request counter so `CloseOnSecond` can serve
+                // exactly one request and then abort the socket without a
+                // response, simulating a peer closing an idle pooled socket.
+                let served = Arc::new(AtomicUsize::new(0));
                 let service = service_fn(move |request: Request<hyper::body::Incoming>| {
                     let bodies = Arc::clone(&bodies);
+                    let served = Arc::clone(&served);
                     async move {
                         let body = request
                             .into_body()
@@ -142,6 +165,13 @@ async fn start_upstream_mode(dir: &Path, pq: bool, mode: Mode) -> MockUpstream {
                             .map(|collected| collected.to_bytes().to_vec())
                             .unwrap_or_default();
                         bodies.lock().unwrap().push(body);
+
+                        let seen = served.fetch_add(1, Ordering::SeqCst);
+                        if matches!(mode, Mode::CloseOnSecond) && seen >= 1 {
+                            return Err(std::io::Error::other(
+                                "mock upstream aborted a reused connection",
+                            ));
+                        }
 
                         let (content_type, response_body): (&str, TestBody) = match mode {
                             Mode::Json => {
@@ -166,6 +196,9 @@ async fn start_upstream_mode(dir: &Path, pq: bool, mode: Mode) -> MockUpstream {
                                 "text/event-stream",
                                 flood_body(Bytes::from(vec![b'x'; chunk_size])),
                             ),
+                            Mode::CloseOnSecond => {
+                                ("application/json", full_body(Bytes::from_static(JSON_OK)))
+                            }
                         };
 
                         let response = hyper::Response::builder()
@@ -173,7 +206,7 @@ async fn start_upstream_mode(dir: &Path, pq: bool, mode: Mode) -> MockUpstream {
                             .header("content-type", content_type)
                             .body(response_body)
                             .unwrap();
-                        Ok::<_, std::convert::Infallible>(response)
+                        Ok::<_, std::io::Error>(response)
                     }
                 });
                 let _ = hyper::server::conn::http1::Builder::new()
@@ -349,14 +382,22 @@ fn run_keygen(dir: &Path) -> EnvelopeKeypair {
 }
 
 fn sign_headers(keypair: &EnvelopeKeypair, body: &[u8]) -> Vec<(String, String)> {
-    let timestamp = q_sentinel::crypto::unix_now();
     let nonce = hex::encode(q_sentinel::crypto::generate_nonce());
-    let signature = keypair.sign(timestamp, &nonce, body).unwrap();
+    sign_headers_with_nonce(keypair, body, &nonce)
+}
+
+fn sign_headers_with_nonce(
+    keypair: &EnvelopeKeypair,
+    body: &[u8],
+    nonce: &str,
+) -> Vec<(String, String)> {
+    let timestamp = q_sentinel::crypto::unix_now();
+    let signature = keypair.sign(timestamp, nonce, body).unwrap();
     vec![
         ("X-QSentinel-Sig".to_string(), hex::encode(signature)),
         ("X-QSentinel-PubKey".to_string(), keypair.public_key_hex()),
         ("X-QSentinel-Timestamp".to_string(), timestamp.to_string()),
-        ("X-QSentinel-Nonce".to_string(), nonce),
+        ("X-QSentinel-Nonce".to_string(), nonce.to_string()),
     ]
 }
 
@@ -798,7 +839,7 @@ async fn test_stream_byte_cap_truncates_and_audits() {
     wait_until_audited(&proxy.audit_path, 1).await;
     assert_eq!(audit_events(&proxy.audit_path), vec!["stream_aborted"]);
     assert!(
-        audit_text(&proxy.audit_path).contains("reason=max_stream_bytes"),
+        audit_text(&proxy.audit_path).contains("reason=byte_cap"),
         "audit detail missing cap reason: {}",
         audit_text(&proxy.audit_path)
     );
@@ -840,7 +881,7 @@ async fn test_stream_idle_timeout_aborts_and_audits() {
     wait_until_audited(&proxy.audit_path, 1).await;
     assert_eq!(audit_events(&proxy.audit_path), vec!["stream_aborted"]);
     assert!(
-        audit_text(&proxy.audit_path).contains("reason=idle_timeout"),
+        audit_text(&proxy.audit_path).contains("reason=chunk_timeout"),
         "audit detail missing timeout reason: {}",
         audit_text(&proxy.audit_path)
     );
@@ -941,6 +982,226 @@ async fn test_key_allowlist_and_revocation_precedence() {
     }
 
     assert_eq!(upstream.received().len(), 2);
+}
+
+#[tokio::test]
+async fn test_stale_pooled_connection_is_retried_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream_mode(dir.path(), true, Mode::CloseOnSecond).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+
+    let headers = sign_headers(&keypair, BODY);
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::OK, "warmup response: {response}");
+
+    // The pooled connection accepted one request, then the mock aborted the
+    // second without a response. The proxy must establish a fresh connection
+    // and retry once instead of surfacing a transport failure.
+    let headers = sign_headers(&keypair, BODY);
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::OK, "retry response: {response}");
+
+    assert_eq!(
+        upstream.received().len(),
+        3,
+        "expected warmup, aborted reuse, and fresh retry"
+    );
+    let metrics = get_metrics(proxy.addr).await;
+    assert!(
+        metric(&metrics, "qsentinel_upstream_pool_reused_total") >= 1,
+        "retry did not start from a pooled connection:\n{metrics}"
+    );
+    verify_chain(&proxy.audit_path).unwrap();
+}
+
+#[tokio::test]
+async fn test_chunked_oversized_body_rejected_413() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy_with(dir.path(), &upstream, &[], "max_body_bytes = 1024\n");
+
+    let headers = sign_headers(&keypair, BODY);
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(format!("http://{}/mcp", proxy.addr))
+        .header("content-type", "application/json");
+    for (name, value) in &headers {
+        builder = builder.header(name.as_str(), value.as_str());
+    }
+    // Four 512-byte chunks with no Content-Length: hyper emits chunked
+    // transfer encoding, so only the streamed-frame cap can reject it.
+    let chunks = vec![Bytes::from(vec![b'a'; 512]); 4];
+    let request = builder.body(chunked_body(chunks)).unwrap();
+
+    let chunked_client: Client<_, TestBody> =
+        Client::builder(TokioExecutor::new()).build_http::<TestBody>();
+    let response = chunked_client
+        .request(request)
+        .await
+        .expect("chunked request");
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&body).contains("stream_limit"),
+        "streamed cap did not fire: {}",
+        String::from_utf8_lossy(&body)
+    );
+
+    assert!(upstream.received().is_empty());
+    wait_until_audited(&proxy.audit_path, 1).await;
+    assert_eq!(
+        audit_events(&proxy.audit_path),
+        vec!["request_body_rejected"]
+    );
+    assert!(
+        audit_text(&proxy.audit_path).contains("reason=stream_limit"),
+        "audit detail missing stream limit: {}",
+        audit_text(&proxy.audit_path)
+    );
+    verify_chain(&proxy.audit_path).unwrap();
+}
+
+#[tokio::test]
+async fn test_nonce_case_canonicalization_and_cache_exhaustion() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy_with(dir.path(), &upstream, &[], "max_replay_entries = 1\n");
+
+    let nonce = hex::encode(q_sentinel::crypto::generate_nonce());
+    let headers = sign_headers_with_nonce(&keypair, BODY, &nonce);
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::OK, "first response: {response}");
+
+    // Same nonce, uppercased header. The signed message lowercases the nonce,
+    // so verification succeeds and the replay check must still reject it.
+    let mut upper_headers = sign_headers_with_nonce(&keypair, BODY, &nonce);
+    for (name, value) in upper_headers.iter_mut() {
+        if name.eq_ignore_ascii_case("x-qsentinel-nonce") {
+            *value = value.to_ascii_uppercase();
+        }
+    }
+    let (status, response) = post(proxy.addr, &upper_headers, BODY).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "case-mutated replay response: {response}"
+    );
+    assert!(
+        response.contains("nonce_replay"),
+        "uppercase nonce bypassed replay: {response}"
+    );
+
+    // A fresh nonce cannot fit: the cache holds one record and the cap is one.
+    // This is a replay-state failure, not a signature failure.
+    let other = hex::encode(q_sentinel::crypto::generate_nonce());
+    let headers = sign_headers_with_nonce(&keypair, BODY, &other);
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "exhaustion response: {response}"
+    );
+    assert!(
+        response.contains("replay_state_error"),
+        "exhaustion was mislabeled: {response}"
+    );
+
+    let metrics = get_metrics(proxy.addr).await;
+    assert_eq!(
+        metric(
+            &metrics,
+            "qsentinel_replay_errors_total{reason=\"cache_exhausted\"}"
+        ),
+        1
+    );
+    assert_eq!(
+        metric(
+            &metrics,
+            "qsentinel_requests_total{outcome=\"replay_error\"}"
+        ),
+        1
+    );
+    wait_until_audited(&proxy.audit_path, 2).await;
+    assert_eq!(
+        audit_events(&proxy.audit_path),
+        vec!["nonce_replay", "replay_state_error"]
+    );
+    verify_chain(&proxy.audit_path).unwrap();
+}
+
+#[tokio::test]
+async fn test_tampered_audit_log_blocks_proxy_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let audit_path = {
+        let proxy = start_proxy(dir.path(), &upstream, &[]);
+        for seed in [1u8, 2u8] {
+            let nonce = hex::encode([seed; 16]);
+            let headers = sign_headers_with_nonce(&keypair, BODY, &nonce);
+            let (status, _) = post(proxy.addr, &headers, BODY).await;
+            assert_eq!(status, StatusCode::OK);
+            let (status, _) = post(proxy.addr, &headers, BODY).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        wait_until_audited(&proxy.audit_path, 2).await;
+        verify_chain(&proxy.audit_path).unwrap();
+
+        let lines: Vec<String> = audit_text(&proxy.audit_path)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 2);
+        std::fs::write(&proxy.audit_path, format!("{}\n{}\n", lines[1], lines[0])).unwrap();
+        proxy.audit_path.clone()
+    };
+
+    assert!(
+        verify_chain(&audit_path).is_err(),
+        "reordered audit lines still verified"
+    );
+
+    let mut child = Command::new(BIN)
+        .arg("proxy")
+        .arg("--policy")
+        .arg(dir.path().join("policy.toml"))
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--upstream")
+        .arg(format!("https://127.0.0.1:{}", upstream.addr.port()))
+        .arg("--audit-log")
+        .arg(&audit_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn q-sentinel with tampered audit log");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(!status.success(), "proxy started on a tampered audit chain");
+            let stderr = child
+                .stderr
+                .take()
+                .map(std::io::read_to_string)
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            assert!(
+                stderr.contains("audit chain broken"),
+                "unexpected startup failure: {stderr}"
+            );
+            break;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("proxy did not reject the tampered audit log");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[tokio::test]

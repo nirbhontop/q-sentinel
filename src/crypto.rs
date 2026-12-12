@@ -141,9 +141,11 @@ pub fn body_digest(body: &[u8]) -> [u8; 32] {
     Sha3_256::digest(body).into()
 }
 
-/// Canonical signed message for one envelope.
+/// Canonical signed message for one envelope. The nonce is lowercased first so
+/// `X-QSentinel-Nonce` casing can never split one nonce into two signed forms.
 pub fn envelope_message(timestamp: u64, nonce_hex: &str, body: &[u8]) -> Vec<u8> {
     let digest = body_digest(body);
+    let nonce_hex = nonce_hex.to_ascii_lowercase();
     let mut message = Vec::with_capacity(DOMAIN.len() + 20 + nonce_hex.len() + 32);
     message.extend_from_slice(DOMAIN);
     message.extend_from_slice(timestamp.to_string().as_bytes());
@@ -216,6 +218,9 @@ struct PersistedNonce {
     expires_at_unix: u64,
 }
 
+/// How many accepted nonces may pass between background expiry sweeps.
+const PRUNE_INTERVAL: usize = 256;
+
 struct Wal {
     path: std::path::PathBuf,
     file: std::fs::File,
@@ -225,6 +230,7 @@ struct Wal {
 struct ReplayState {
     seen: HashMap<[u8; NONCE_LEN], u64>,
     wal: Option<Wal>,
+    since_prune: usize,
 }
 
 /// Thread-safe, bounded nonce cache with an optional crash-safe WAL.
@@ -253,6 +259,7 @@ impl ReplayGuard {
             state: Mutex::new(ReplayState {
                 seen: HashMap::new(),
                 wal: None,
+                since_prune: 0,
             }),
         }
     }
@@ -331,7 +338,11 @@ impl ReplayGuard {
         Ok(Self {
             window_secs,
             max_entries,
-            state: Mutex::new(ReplayState { seen, wal }),
+            state: Mutex::new(ReplayState {
+                seen,
+                wal,
+                since_prune: 0,
+            }),
         })
     }
 
@@ -345,21 +356,27 @@ impl ReplayGuard {
     }
 
     /// Record a nonce after the signature has been verified. Duplicates and
-    /// overflow are rejected; pruning keeps the map bounded under load.
+    /// overflow are rejected. Expired records are swept lazily, every
+    /// `PRUNE_INTERVAL` accepted nonces and whenever the map is full, so the
+    /// hot path does not pay an O(N) scan on every request.
     pub fn record_nonce(&self, nonce: [u8; NONCE_LEN], now: u64) -> Result<(), ReplayError> {
         let mut state = self.state.lock().map_err(|_| ReplayError::Poisoned)?;
-        state.seen.retain(|_, expires_at| *expires_at > now);
 
         if state.seen.contains_key(&nonce) {
             return Err(ReplayError::DuplicateNonce);
+        }
+        if state.seen.len() >= self.max_entries || state.since_prune >= PRUNE_INTERVAL {
+            state.seen.retain(|_, expires_at| *expires_at > now);
+            state.since_prune = 0;
         }
         if state.seen.len() >= self.max_entries {
             return Err(ReplayError::CacheExhausted);
         }
         let expires_at = now.saturating_add(self.window_secs.saturating_mul(2));
         state.seen.insert(nonce, expires_at);
+        state.since_prune = state.since_prune.saturating_add(1);
 
-        let ReplayState { seen, wal } = &mut *state;
+        let ReplayState { seen, wal, .. } = &mut *state;
         if let Some(wal) = wal.as_mut() {
             let record = PersistedNonce {
                 nonce: hex::encode(nonce),
@@ -398,7 +415,7 @@ fn rewrite_state(
     path: &std::path::Path,
     seen: &HashMap<[u8; NONCE_LEN], u64>,
 ) -> Result<(), ReplayError> {
-    let tmp = path.with_extension("tmp");
+    let tmp = state_temp_path(path);
     {
         let file = std::fs::File::create(&tmp)?;
         let mut writer = std::io::BufWriter::new(file);
@@ -418,6 +435,16 @@ fn rewrite_state(
     }
     std::fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Crash-safe compaction target: same directory as the state file, unique per
+/// process so concurrent writers or stale files cannot collide.
+fn state_temp_path(path: &std::path::Path) -> std::path::PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "replay".to_string());
+    path.with_file_name(format!(".{name}.tmp.{}", std::process::id()))
 }
 
 #[cfg(test)]
@@ -562,6 +589,99 @@ mod tests {
             ReplayGuard::open(300, 100, Some(&path)),
             Err(ReplayError::Persistence(_))
         ));
+    }
+
+    #[test]
+    fn uppercase_nonce_canonicalizes_in_the_signed_message() {
+        let upper = "AABBCCDDEEFF00112233445566778899";
+        let lower = upper.to_ascii_lowercase();
+        assert_eq!(
+            envelope_message(1_700_000_000, upper, b"x"),
+            envelope_message(1_700_000_000, &lower, b"x")
+        );
+
+        let keypair = keypair();
+        let signature = keypair.sign(1_700_000_000, upper, b"x").unwrap();
+        keypair
+            .verify(1_700_000_000, &lower, b"x", &signature)
+            .unwrap();
+        let signature = keypair.sign(1_700_000_000, &lower, b"x").unwrap();
+        keypair
+            .verify(1_700_000_000, upper, b"x", &signature)
+            .unwrap();
+    }
+
+    #[test]
+    fn replay_guard_sweeps_expired_entries_lazily() {
+        let guard = ReplayGuard::new(1, 100_000);
+        for i in 0..600u64 {
+            let mut nonce = [0u8; NONCE_LEN];
+            nonce[..8].copy_from_slice(&i.to_le_bytes());
+            guard.record_nonce(nonce, i * 10).unwrap();
+        }
+        // Every entry expires 2 seconds after insertion, so only the current
+        // prune interval can still be resident.
+        assert!(guard.len() <= PRUNE_INTERVAL);
+    }
+
+    #[test]
+    fn oversized_replay_state_on_load_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.jsonl");
+        let now = unix_now();
+        let mut text = String::new();
+        for seed in 1u8..=3 {
+            let record = PersistedNonce {
+                nonce: hex::encode([seed; NONCE_LEN]),
+                expires_at_unix: now + 10_000,
+            };
+            text.push_str(&serde_json::to_string(&record).unwrap());
+            text.push('\n');
+        }
+        std::fs::write(&path, text).unwrap();
+
+        assert!(matches!(
+            ReplayGuard::open(300, 2, Some(&path)),
+            Err(ReplayError::Persistence(_))
+        ));
+    }
+
+    #[test]
+    fn wal_compacts_after_twice_the_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.jsonl");
+        let guard = ReplayGuard::open(1, 2, Some(&path)).unwrap();
+        let base = unix_now();
+        for i in 0..5u8 {
+            let nonce = [i + 1; NONCE_LEN];
+            guard.record_nonce(nonce, base + u64::from(i) * 10).unwrap();
+        }
+
+        let lines: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 1, "compaction did not rewrite the WAL");
+        let last: PersistedNonce = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(last.nonce, hex::encode([5u8; NONCE_LEN]));
+
+        let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary files leaked: {leftovers:?}"
+        );
+
+        let reopened = ReplayGuard::open(1, 2, Some(&path)).unwrap();
+        assert_eq!(
+            reopened.record_nonce([5u8; NONCE_LEN], unix_now()),
+            Err(ReplayError::DuplicateNonce)
+        );
     }
 
     #[test]

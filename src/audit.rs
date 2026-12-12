@@ -34,8 +34,6 @@ pub enum AuditError {
     BrokenChain { line: u64, reason: String },
     #[error("audit log lock is poisoned")]
     Poisoned,
-    #[error("audit path has no parent directory")]
-    NoParent,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,8 +81,14 @@ impl AuditLog {
                 line: report.entries,
                 reason: "terminal hash is not valid hex".into(),
             })?;
-            let mut bytes = [0u8; 32];
-            bytes.copy_from_slice(&digest);
+            let bytes: [u8; 32] =
+                digest
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| AuditError::BrokenChain {
+                        line: report.entries,
+                        reason: "terminal hash is not 32 bytes".into(),
+                    })?;
             (bytes, report.entries)
         } else {
             (GENESIS_HASH, 0)
@@ -101,8 +105,8 @@ impl AuditLog {
         &self.path
     }
 
-    /// Append one event. The line is flushed before returning so a blocked
-    /// request is durable even if the process is killed immediately after.
+    /// Append one event. The line is flushed and fsynced before returning so a
+    /// blocked request survives an immediate process kill or power loss.
     pub fn record(&self, event: &str, detail: &str) -> Result<(), AuditError> {
         let mut state = self.state.lock().map_err(|_| AuditError::Poisoned)?;
         state.seq = state.seq.saturating_add(1);
@@ -125,6 +129,7 @@ impl AuditLog {
             writer.write_all(line.as_bytes())?;
             writer.flush()?;
         }
+        state.file.sync_data()?;
         state.prev = hash;
         Ok(())
     }
@@ -279,5 +284,55 @@ mod tests {
             .replacen("nonce=aa", "nonce=bb", 1);
         std::fs::write(&path, tampered).unwrap();
         assert!(AuditLog::open(&path).is_err());
+    }
+
+    #[test]
+    fn reordered_lines_and_mutated_prev_hash_are_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let log = AuditLog::open(&path).unwrap();
+        log.record("a", "1").unwrap();
+        log.record("b", "2").unwrap();
+        log.record("c", "3").unwrap();
+        drop(log);
+
+        let lines: Vec<String> = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        std::fs::write(&path, format!("{}\n{}\n{}\n", lines[0], lines[2], lines[1])).unwrap();
+        assert!(matches!(
+            verify_chain(&path),
+            Err(AuditError::BrokenChain { .. })
+        ));
+        assert!(AuditLog::open(&path).is_err());
+
+        let second = dir.path().join("mutated-prev.jsonl");
+        let log = AuditLog::open(&second).unwrap();
+        log.record("a", "1").unwrap();
+        log.record("b", "2").unwrap();
+        drop(log);
+
+        let mut entries: Vec<serde_json::Value> = std::fs::read_to_string(&second)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let original_prev = entries[1]["prev_hash"].as_str().unwrap().to_string();
+        let mut bytes: Vec<u8> = hex::decode(&original_prev).unwrap();
+        bytes[0] ^= 0xff;
+        entries[1]["prev_hash"] = serde_json::Value::String(hex::encode(bytes));
+        let rewritten: String = entries
+            .iter()
+            .map(|entry| format!("{}\n", serde_json::to_string(entry).unwrap()))
+            .collect();
+        std::fs::write(&second, rewritten).unwrap();
+
+        assert!(matches!(
+            verify_chain(&second),
+            Err(AuditError::BrokenChain { .. })
+        ));
+        assert!(AuditLog::open(&second).is_err());
     }
 }
