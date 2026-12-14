@@ -1156,7 +1156,10 @@ mod group_commit_tests {
         for h in handles {
             h.join().unwrap();
         }
-        println!("800 durable nonces from 16 threads: {:?}", started.elapsed());
+        println!(
+            "800 durable nonces from 16 threads: {:?}",
+            started.elapsed()
+        );
         drop(guard);
         let reopened = ReplayGuard::open(60, 10_000, Some(&path)).unwrap();
         assert_eq!(reopened.len(), 800);

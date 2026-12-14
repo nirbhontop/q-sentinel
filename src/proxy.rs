@@ -726,7 +726,8 @@ async fn proxy_handler(
             Outcome::MethodNotAllowed,
             "method_not_allowed",
             &format!("method={}", request.method()),
-        ).await;
+        )
+        .await;
     }
 
     // Policy override attempts never reach verification or forwarding.
@@ -737,7 +738,8 @@ async fn proxy_handler(
             Outcome::PolicyOverride,
             "policy_override_attempt",
             &format!("header={name}"),
-        ).await;
+        )
+        .await;
     }
 
     let header_bytes = header_block_bytes(request.headers());
@@ -748,7 +750,8 @@ async fn proxy_handler(
             Outcome::HeaderTooLarge,
             "request_headers_rejected",
             &format!("reason=size bytes={header_bytes} limit={MAX_HEADER_BYTES}"),
-        ).await;
+        )
+        .await;
     }
 
     if request.uri().authority().is_some() {
@@ -758,7 +761,8 @@ async fn proxy_handler(
             Outcome::BadFraming,
             "request_framing_rejected",
             "reason=absolute_form_target",
-        ).await;
+        )
+        .await;
     }
 
     if let Err(reason) = validate_request_framing(request.headers()) {
@@ -768,7 +772,8 @@ async fn proxy_handler(
             Outcome::BadFraming,
             "request_framing_rejected",
             &format!("reason={reason}"),
-        ).await;
+        )
+        .await;
     }
 
     let path = request.uri().path().to_string();
@@ -779,7 +784,8 @@ async fn proxy_handler(
             Outcome::PathNotAllowed,
             "path_not_allowed",
             &format!("path={path}"),
-        ).await;
+        )
+        .await;
     }
 
     let _permit = match Arc::clone(&state.requests).try_acquire_owned() {
@@ -791,7 +797,8 @@ async fn proxy_handler(
                 Outcome::ConcurrencyLimit,
                 "concurrency_limit",
                 "in_flight_requests",
-            ).await
+            )
+            .await
         }
     };
 
@@ -810,7 +817,8 @@ async fn proxy_handler(
                     Outcome::BodyTooLarge,
                     "request_body_rejected",
                     &format!("reason=content_length limit={body_limit}"),
-                ).await
+                )
+                .await
             }
             Ok(_) => {}
             Err(reason) => {
@@ -820,7 +828,8 @@ async fn proxy_handler(
                     Outcome::BadFraming,
                     "request_framing_rejected",
                     &format!("reason={reason}"),
-                ).await
+                )
+                .await
             }
         }
     }
@@ -835,7 +844,8 @@ async fn proxy_handler(
                 Outcome::BodyTooLarge,
                 "request_body_rejected",
                 &format!("reason=stream_limit limit={body_limit}"),
-            ).await
+            )
+            .await
         }
     };
 
@@ -870,29 +880,39 @@ async fn proxy_handler(
                 Outcome::Downgrade,
                 "tls_downgrade_blocked",
                 &format!("negotiated={negotiated}"),
-            ).await
+            )
+            .await
         }
-        Ok(Err(ForwardFailure::StreamCapacity)) => block(
-            &state,
-            StatusCode::SERVICE_UNAVAILABLE,
-            Outcome::StreamCapacity,
-            "stream_capacity_exceeded",
-            "max_concurrent_streams",
-        ).await,
-        Ok(Err(ForwardFailure::Transport(code))) => block(
-            &state,
-            StatusCode::BAD_GATEWAY,
-            Outcome::UpstreamError,
-            "upstream_error",
-            &code,
-        ).await,
-        Err(_) => block(
-            &state,
-            StatusCode::BAD_GATEWAY,
-            Outcome::UpstreamError,
-            "upstream_error",
-            &format!("reason=request_timeout secs={}", request_timeout.as_secs()),
-        ).await,
+        Ok(Err(ForwardFailure::StreamCapacity)) => {
+            block(
+                &state,
+                StatusCode::SERVICE_UNAVAILABLE,
+                Outcome::StreamCapacity,
+                "stream_capacity_exceeded",
+                "max_concurrent_streams",
+            )
+            .await
+        }
+        Ok(Err(ForwardFailure::Transport(code))) => {
+            block(
+                &state,
+                StatusCode::BAD_GATEWAY,
+                Outcome::UpstreamError,
+                "upstream_error",
+                &code,
+            )
+            .await
+        }
+        Err(_) => {
+            block(
+                &state,
+                StatusCode::BAD_GATEWAY,
+                Outcome::UpstreamError,
+                "upstream_error",
+                &format!("reason=request_timeout secs={}", request_timeout.as_secs()),
+            )
+            .await
+        }
     }
 }
 
@@ -1110,20 +1130,20 @@ async fn verify_envelope(
         state.guard.record_nonce(nonce, now)
     };
     recorded.map_err(|error| match error {
-            ReplayError::DuplicateNonce => EnvelopeFailure::Replay,
-            ReplayError::CacheExhausted => EnvelopeFailure::ReplayState {
-                reason: ReplayReason::CacheExhausted,
-                detail: "cache is full".to_string(),
-            },
-            ReplayError::Poisoned => EnvelopeFailure::ReplayState {
-                reason: ReplayReason::Poisoned,
-                detail: "cache lock is poisoned".to_string(),
-            },
-            ReplayError::Persistence(detail) => EnvelopeFailure::ReplayState {
-                reason: ReplayReason::Persistence,
-                detail,
-            },
-        })?;
+        ReplayError::DuplicateNonce => EnvelopeFailure::Replay,
+        ReplayError::CacheExhausted => EnvelopeFailure::ReplayState {
+            reason: ReplayReason::CacheExhausted,
+            detail: "cache is full".to_string(),
+        },
+        ReplayError::Poisoned => EnvelopeFailure::ReplayState {
+            reason: ReplayReason::Poisoned,
+            detail: "cache lock is poisoned".to_string(),
+        },
+        ReplayError::Persistence(detail) => EnvelopeFailure::ReplayState {
+            reason: ReplayReason::Persistence,
+            detail,
+        },
+    })?;
 
     Ok(())
 }
