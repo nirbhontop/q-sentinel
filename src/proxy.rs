@@ -502,7 +502,7 @@ impl UpstreamPool {
 struct ProxyState {
     policy: Arc<Policy>,
     audit: Arc<AuditLog>,
-    guard: ReplayGuard,
+    guard: Arc<ReplayGuard>,
     tls: Arc<ClientConfig>,
     upstream: Upstream,
     pool: UpstreamPool,
@@ -582,7 +582,7 @@ pub async fn run(config: ProxyConfig) -> Result<(), ProxyError> {
     let state = Arc::new(ProxyState {
         policy: Arc::clone(&config.policy),
         audit: config.audit,
-        guard,
+        guard: Arc::new(guard),
         tls,
         upstream,
         pool,
@@ -726,7 +726,7 @@ async fn proxy_handler(
             Outcome::MethodNotAllowed,
             "method_not_allowed",
             &format!("method={}", request.method()),
-        );
+        ).await;
     }
 
     // Policy override attempts never reach verification or forwarding.
@@ -737,7 +737,7 @@ async fn proxy_handler(
             Outcome::PolicyOverride,
             "policy_override_attempt",
             &format!("header={name}"),
-        );
+        ).await;
     }
 
     let header_bytes = header_block_bytes(request.headers());
@@ -748,7 +748,7 @@ async fn proxy_handler(
             Outcome::HeaderTooLarge,
             "request_headers_rejected",
             &format!("reason=size bytes={header_bytes} limit={MAX_HEADER_BYTES}"),
-        );
+        ).await;
     }
 
     if request.uri().authority().is_some() {
@@ -758,7 +758,7 @@ async fn proxy_handler(
             Outcome::BadFraming,
             "request_framing_rejected",
             "reason=absolute_form_target",
-        );
+        ).await;
     }
 
     if let Err(reason) = validate_request_framing(request.headers()) {
@@ -768,7 +768,7 @@ async fn proxy_handler(
             Outcome::BadFraming,
             "request_framing_rejected",
             &format!("reason={reason}"),
-        );
+        ).await;
     }
 
     let path = request.uri().path().to_string();
@@ -779,7 +779,7 @@ async fn proxy_handler(
             Outcome::PathNotAllowed,
             "path_not_allowed",
             &format!("path={path}"),
-        );
+        ).await;
     }
 
     let _permit = match Arc::clone(&state.requests).try_acquire_owned() {
@@ -791,7 +791,7 @@ async fn proxy_handler(
                 Outcome::ConcurrencyLimit,
                 "concurrency_limit",
                 "in_flight_requests",
-            )
+            ).await
         }
     };
 
@@ -810,7 +810,7 @@ async fn proxy_handler(
                     Outcome::BodyTooLarge,
                     "request_body_rejected",
                     &format!("reason=content_length limit={body_limit}"),
-                )
+                ).await
             }
             Ok(_) => {}
             Err(reason) => {
@@ -820,7 +820,7 @@ async fn proxy_handler(
                     Outcome::BadFraming,
                     "request_framing_rejected",
                     &format!("reason={reason}"),
-                )
+                ).await
             }
         }
     }
@@ -835,7 +835,7 @@ async fn proxy_handler(
                 Outcome::BodyTooLarge,
                 "request_body_rejected",
                 &format!("reason=stream_limit limit={body_limit}"),
-            )
+            ).await
         }
     };
 
@@ -852,7 +852,7 @@ async fn proxy_handler(
         if let Err(failure) = verified {
             let (event, detail) = failure.audit_fields();
             failure.record(&state.metrics);
-            return block(&state, failure.status(), failure.outcome(), event, &detail);
+            return block(&state, failure.status(), failure.outcome(), event, &detail).await;
         }
     }
 
@@ -870,7 +870,7 @@ async fn proxy_handler(
                 Outcome::Downgrade,
                 "tls_downgrade_blocked",
                 &format!("negotiated={negotiated}"),
-            )
+            ).await
         }
         Ok(Err(ForwardFailure::StreamCapacity)) => block(
             &state,
@@ -878,21 +878,21 @@ async fn proxy_handler(
             Outcome::StreamCapacity,
             "stream_capacity_exceeded",
             "max_concurrent_streams",
-        ),
+        ).await,
         Ok(Err(ForwardFailure::Transport(code))) => block(
             &state,
             StatusCode::BAD_GATEWAY,
             Outcome::UpstreamError,
             "upstream_error",
             &code,
-        ),
+        ).await,
         Err(_) => block(
             &state,
             StatusCode::BAD_GATEWAY,
             Outcome::UpstreamError,
             "upstream_error",
             &format!("reason=request_timeout secs={}", request_timeout.as_secs()),
-        ),
+        ).await,
     }
 }
 
@@ -1097,10 +1097,19 @@ async fn verify_envelope(
     // Persist before accept: record_nonce returns only after the WAL append has
     // been synced (when a state path is configured). On any error nothing is
     // inserted and the request fails closed.
-    state
-        .guard
-        .record_nonce(nonce, now)
-        .map_err(|error| match error {
+    // With a WAL this fsyncs (group-committed), so keep it off the reactor.
+    let recorded = if state.guard.is_persistent() {
+        let guard = Arc::clone(&state.guard);
+        tokio::task::spawn_blocking(move || guard.record_nonce(nonce, now))
+            .await
+            .map_err(|_| EnvelopeFailure::ReplayState {
+                reason: ReplayReason::Persistence,
+                detail: "replay task failed".to_string(),
+            })?
+    } else {
+        state.guard.record_nonce(nonce, now)
+    };
+    recorded.map_err(|error| match error {
             ReplayError::DuplicateNonce => EnvelopeFailure::Replay,
             ReplayError::CacheExhausted => EnvelopeFailure::ReplayState {
                 reason: ReplayReason::CacheExhausted,
@@ -1532,7 +1541,7 @@ fn is_hop_by_hop(name: &HeaderName) -> bool {
     ) || name.as_str().starts_with("proxy-")
 }
 
-fn block(
+async fn block(
     state: &ProxyState,
     status: StatusCode,
     outcome: Outcome,
@@ -1545,7 +1554,13 @@ fn block(
         "event": event,
         "detail": detail,
     });
-    match state.audit.record(event, detail) {
+    // Group-committed fsync can block; keep it off the reactor.
+    let audit = Arc::clone(&state.audit);
+    let (event_owned, detail_owned) = (event.to_owned(), detail.to_owned());
+    let result = tokio::task::spawn_blocking(move || audit.record(&event_owned, &detail_owned))
+        .await
+        .unwrap_or(Err(crate::audit::AuditError::Poisoned));
+    match result {
         Ok(()) => json_response(status, &payload),
         Err(error) => {
             eprintln!("q-sentinel: audit write failed: {error}");

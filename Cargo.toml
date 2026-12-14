@@ -46,5 +46,5 @@ rcgen = "0.13"
 tempfile = "3"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
