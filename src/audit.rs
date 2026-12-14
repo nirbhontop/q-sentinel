@@ -25,7 +25,7 @@
 //! lifetime; a second process that tries to open the same log fails closed.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -72,12 +72,18 @@ struct AuditState {
     file: File,
     prev: [u8; 32],
     seq: u64,
+    /// File length tracked in memory; avoids a metadata syscall per append.
+    len: u64,
+    /// Appends written so far; used for group-commit fsync.
+    write_gen: u64,
 }
 
 /// Append-only, hash-chained log guarded by a mutex and an exclusive file lock.
 pub struct AuditLog {
     path: PathBuf,
     state: Mutex<AuditState>,
+    /// Highest `write_gen` known durable; serializes fsync leaders.
+    synced_gen: Mutex<u64>,
     /// Held for the process lifetime; prevents two writers interleaving seq
     /// numbers into one chain, which would make the log unverifiable.
     _lock: File,
@@ -116,9 +122,11 @@ impl AuditLog {
         };
 
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let len = file.metadata()?.len();
         Ok(Self {
             path,
-            state: Mutex::new(AuditState { file, prev, seq }),
+            state: Mutex::new(AuditState { file, prev, seq, len, write_gen: 0 }),
+            synced_gen: Mutex::new(0),
             _lock: lock,
         })
     }
@@ -153,25 +161,40 @@ impl AuditLog {
         // Capture the pre-append length so a short write can be truncated back
         // to the last durable line instead of leaving a fragment that would
         // fail verification on the next startup.
-        let start = state.file.metadata()?.len();
-        let write_result = {
-            let mut writer = BufWriter::new(&mut state.file);
-            writer
-                .write_all(line.as_bytes())
-                .and_then(|()| writer.flush())
-        };
+        let start = state.len;
+        let write_result = state
+            .file
+            .write_all(line.as_bytes())
+            .and_then(|()| state.file.flush());
         if let Err(error) = write_result {
             let _ = state.file.set_len(start);
             return Err(error.into());
         }
-        if let Err(error) = state.file.sync_data() {
-            let _ = state.file.set_len(start);
-            return Err(error.into());
-        }
-
-        // Only after the durable append succeeds does the in-memory chain move.
+        // The line is written and the chain advances under the lock so order
+        // is fixed; the fsync below is group-committed outside it.
+        state.len = start + line.len() as u64;
         state.seq = next_seq;
         state.prev = hash;
+        state.write_gen += 1;
+        let my_gen = state.write_gen;
+        drop(state);
+
+        self.sync_through(my_gen)
+    }
+
+    /// One `sync_data` covers every append written before it; followers whose
+    /// append is already covered return without touching the disk.
+    fn sync_through(&self, target: u64) -> Result<(), AuditError> {
+        let mut synced = self.synced_gen.lock().map_err(|_| AuditError::Poisoned)?;
+        if *synced >= target {
+            return Ok(());
+        }
+        let (handle, covers) = {
+            let state = self.state.lock().map_err(|_| AuditError::Poisoned)?;
+            (state.file.try_clone()?, state.write_gen)
+        };
+        handle.sync_data()?;
+        *synced = (*synced).max(covers);
         Ok(())
     }
 }

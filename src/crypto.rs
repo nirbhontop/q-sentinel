@@ -269,15 +269,43 @@ pub fn envelope_message(context: &EnvelopeContext<'_>) -> Result<Vec<u8>, Crypto
     Ok(message)
 }
 
+const KEY_CACHE_CAP: usize = 64;
+
+type KeyCache = Mutex<HashMap<Vec<u8>, std::sync::Arc<VerifyingKey<MlDsa65>>>>;
+
+/// Decoding a verifying key expands the public matrix, which costs a real
+/// slice of each verification. Callers reuse a handful of keys, so decoded keys
+/// are cached (bounded; cleared when full so attacker-chosen keys cannot grow
+/// memory). The cache holds public data only and never changes a verdict.
+fn cached_verifying_key(
+    public_key: &[u8],
+) -> Result<std::sync::Arc<VerifyingKey<MlDsa65>>, CryptoError> {
+    static CACHE: std::sync::OnceLock<KeyCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(map) = cache.lock() {
+        if let Some(key) = map.get(public_key) {
+            return Ok(std::sync::Arc::clone(key));
+        }
+    }
+    let encoded_key = EncodedVerifyingKey::<MlDsa65>::try_from(public_key)
+        .map_err(|_| CryptoError::PublicKeyLength)?;
+    let key = std::sync::Arc::new(VerifyingKey::<MlDsa65>::decode(&encoded_key));
+    if let Ok(mut map) = cache.lock() {
+        if map.len() >= KEY_CACHE_CAP {
+            map.clear();
+        }
+        map.insert(public_key.to_vec(), std::sync::Arc::clone(&key));
+    }
+    Ok(key)
+}
+
 /// Verify a detached ML-DSA-65 signature over the canonical v2 envelope.
 pub fn verify_signature(
     public_key: &[u8],
     context: &EnvelopeContext<'_>,
     signature: &[u8],
 ) -> Result<(), CryptoError> {
-    let encoded_key = EncodedVerifyingKey::<MlDsa65>::try_from(public_key)
-        .map_err(|_| CryptoError::PublicKeyLength)?;
-    let verifying_key = VerifyingKey::<MlDsa65>::decode(&encoded_key);
+    let verifying_key = cached_verifying_key(public_key)?;
 
     let encoded_signature = EncodedSignature::<MlDsa65>::try_from(signature)
         .map_err(|_| CryptoError::SignatureLength)?;
@@ -336,6 +364,9 @@ struct Wal {
     path: PathBuf,
     file: std::fs::File,
     lines: usize,
+    /// Current file length, tracked in memory so appends need no `metadata()`
+    /// syscall. Only mutated under the state lock, the sole appender.
+    len: u64,
     /// Held for the lifetime of the guard. A second process cannot open the
     /// same replay state; cross-process nonce races are impossible.
     _lock: std::fs::File,
@@ -345,6 +376,8 @@ struct ReplayState {
     seen: HashMap<[u8; NONCE_LEN], u64>,
     wal: Option<Wal>,
     since_prune: usize,
+    /// Number of WAL appends written (not necessarily synced) so far.
+    write_gen: u64,
 }
 
 /// Thread-safe, bounded nonce cache with an optional crash-safe WAL.
@@ -364,6 +397,9 @@ pub struct ReplayGuard {
     window_secs: u64,
     max_entries: usize,
     state: Mutex<ReplayState>,
+    /// Highest `write_gen` known durable. Also serializes fsync leaders so one
+    /// `sync_data` covers every append written before it (group commit).
+    synced_gen: Mutex<u64>,
 }
 
 impl ReplayGuard {
@@ -375,7 +411,9 @@ impl ReplayGuard {
                 seen: HashMap::new(),
                 wal: None,
                 since_prune: 0,
+                write_gen: 0,
             }),
+            synced_gen: Mutex::new(0),
         }
     }
 
@@ -448,10 +486,12 @@ impl ReplayGuard {
                 .create(true)
                 .append(true)
                 .open(path)?;
+            let len = file.metadata()?.len();
             wal = Some(Wal {
                 path: path.to_path_buf(),
                 file,
                 lines: seen.len(),
+                len,
                 _lock: lock,
             });
         }
@@ -463,7 +503,9 @@ impl ReplayGuard {
                 seen,
                 wal,
                 since_prune: 0,
+                write_gen: 0,
             }),
+            synced_gen: Mutex::new(0),
         })
     }
 
@@ -494,7 +536,8 @@ impl ReplayGuard {
         }
         let expires_at = now.saturating_add(self.window_secs.saturating_mul(2));
 
-        let ReplayState { wal, .. } = &mut *state;
+        let mut my_gen = 0;
+        let ReplayState { wal, write_gen, .. } = &mut *state;
         if let Some(wal) = wal.as_mut() {
             let record = PersistedNonce {
                 nonce: hex::encode(nonce),
@@ -504,11 +547,9 @@ impl ReplayGuard {
                 ReplayError::Persistence(format!("could not encode replay record: {error}"))
             })?;
             line.push('\n');
-            // Persist before accepting. sync_data makes an acknowledged nonce
-            // survive a crash; on any failure nothing is inserted. A short or
-            // failed append is truncated back so the next startup does not
-            // choke on a fragment from a record that was never acknowledged.
-            let start = wal.file.metadata()?.len();
+            // A short or failed append is truncated back so the next startup
+            // does not choke on a fragment from a record never acknowledged.
+            let start = wal.len;
             let write_result = wal
                 .file
                 .write_all(line.as_bytes())
@@ -517,28 +558,65 @@ impl ReplayGuard {
                 let _ = wal.file.set_len(start);
                 return Err(error.into());
             }
-            if let Err(error) = wal.file.sync_data() {
-                let _ = wal.file.set_len(start);
-                return Err(error.into());
-            }
+            wal.len = start + line.len() as u64;
             wal.lines = wal.lines.saturating_add(1);
+            *write_gen += 1;
+            my_gen = *write_gen;
         }
 
+        // Reserve in memory before the fsync so a concurrent duplicate is
+        // rejected while this append is in flight. If the sync fails the nonce
+        // stays burned (fail closed) and the request is refused.
         state.seen.insert(nonce, expires_at);
         state.since_prune = state.since_prune.saturating_add(1);
 
         let ReplayState { seen, wal, .. } = &mut *state;
         if let Some(wal) = wal.as_mut() {
             if wal.lines > self.max_entries.saturating_mul(2) {
+                // The rewrite fsyncs the compacted file, which already
+                // contains every entry written so far.
                 rewrite_state(&wal.path, seen)?;
                 wal.file = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(&wal.path)?;
                 wal.lines = seen.len();
+                wal.len = wal.file.metadata()?.len();
             }
         }
+        drop(state);
+
+        if my_gen != 0 {
+            self.sync_through(my_gen)?;
+        }
         Ok(())
+    }
+
+    /// Group commit: make every append up to `target` durable. One leader
+    /// fsyncs on behalf of all appends written before it; followers whose
+    /// generation is already covered return without touching the disk.
+    fn sync_through(&self, target: u64) -> Result<(), ReplayError> {
+        let mut synced = self.synced_gen.lock().map_err(|_| ReplayError::Poisoned)?;
+        if *synced >= target {
+            return Ok(());
+        }
+        let (handle, covers) = {
+            let state = self.state.lock().map_err(|_| ReplayError::Poisoned)?;
+            let wal = state.wal.as_ref().ok_or(ReplayError::Poisoned)?;
+            (wal.file.try_clone()?, state.write_gen)
+        };
+        handle.sync_data()?;
+        *synced = (*synced).max(covers);
+        Ok(())
+    }
+
+    /// True when accepted nonces are persisted, i.e. `record_nonce` can block
+    /// on disk and should run off the async reactor.
+    pub fn is_persistent(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| state.wal.is_some())
+            .unwrap_or(false)
     }
 
     pub fn len(&self) -> usize {
@@ -1048,5 +1126,39 @@ mod tests {
         let per_verify_us = started.elapsed().as_micros() as f64 / iterations as f64;
         println!("ML-DSA-65 verify: {per_verify_us:.1} us/op over {iterations} ops");
         assert!(per_verify_us < 100_000.0);
+    }
+}
+
+#[cfg(test)]
+mod group_commit_tests {
+    use super::*;
+
+    #[test]
+    fn persistent_concurrent_records_are_all_durable_and_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.jsonl");
+        let guard = std::sync::Arc::new(ReplayGuard::open(60, 10_000, Some(&path)).unwrap());
+        let now = unix_now();
+        let started = std::time::Instant::now();
+        let handles: Vec<_> = (0..16u8)
+            .map(|t| {
+                let guard = std::sync::Arc::clone(&guard);
+                std::thread::spawn(move || {
+                    for i in 0..50u8 {
+                        let mut nonce = [0u8; NONCE_LEN];
+                        nonce[0] = t;
+                        nonce[1] = i;
+                        guard.record_nonce(nonce, now).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        println!("800 durable nonces from 16 threads: {:?}", started.elapsed());
+        drop(guard);
+        let reopened = ReplayGuard::open(60, 10_000, Some(&path)).unwrap();
+        assert_eq!(reopened.len(), 800);
     }
 }
