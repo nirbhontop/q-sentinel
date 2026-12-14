@@ -1,4 +1,4 @@
-# [q-sentinel](https://qsentinel-pi.vercel.app/)
+# [q-sentinel](https://q-sentinel-mcp.vercel.app/)
 
 `q-sentinel` is a local enforcing proxy and ML-DSA-65 envelope verifier for MCP
 JSON-RPC traffic. It sits between an MCP client and an upstream MCP server,
