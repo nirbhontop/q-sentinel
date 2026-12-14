@@ -125,7 +125,13 @@ impl AuditLog {
         let len = file.metadata()?.len();
         Ok(Self {
             path,
-            state: Mutex::new(AuditState { file, prev, seq, len, write_gen: 0 }),
+            state: Mutex::new(AuditState {
+                file,
+                prev,
+                seq,
+                len,
+                write_gen: 0,
+            }),
             synced_gen: Mutex::new(0),
             _lock: lock,
         })
