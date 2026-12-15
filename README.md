@@ -5,10 +5,18 @@ JSON-RPC traffic. It sits between an MCP client and an upstream MCP server,
 loads a policy document once at startup, and drops any request that tries to
 weaken that policy or that fails cryptographic verification.
 
-Version 0.3.0 introduces **envelope v2**: the signature now binds the HTTP
+Version 0.4.0 adds **deployment modes** and **MCP method authorization**:
+`deployment_mode = "secure"` makes an empty key allowlist a startup error
+instead of silently accepting every key; the new `allowed_methods` field gates
+which JSON-RPC method values are forwarded; and `q-sentinel policy validate`
+and `policy explain` give operators a way to audit the loaded policy from the
+command line. For the full change log see
+[`docs/IMPLEMENTATION-LOG.md`](docs/IMPLEMENTATION-LOG.md).
+
+Version 0.3.0 introduced **envelope v2**: the signature now binds the HTTP
 method, path, query string, and content type in addition to the timestamp,
-nonce, and exact body bytes. v1 signatures are rejected outright. The change is
-breaking by design; see [`docs/ENVELOPE-V2.md`](docs/ENVELOPE-V2.md).
+nonce, and exact body bytes. v1 signatures are rejected outright. The change
+was breaking by design; see [`docs/ENVELOPE-V2.md`](docs/ENVELOPE-V2.md).
 
 ## Threat model
 
@@ -30,7 +38,12 @@ for that traffic:
   invalidates it.
 - Only paths in `allowed_paths` are forwarded; the default is `/mcp` exactly.
 - Revoked key fingerprints are rejected, and so are keys outside a configured
-  allowlist. Revocation always wins over the allowlist.
+  allowlist. Revocation always wins over the allowlist. With
+  `deployment_mode = "secure"`, an empty allowlist is a startup error; with
+  the default `"development"` mode it accepts any non-revoked key.
+- After a valid signature, the JSON-RPC `method` field is checked against
+  `allowed_methods`. The default covers all standard MCP methods; an empty
+  list rejects every request.
 - Replayed nonces are rejected inside `replay_window_secs`, and the nonce cache
   is hard-bounded by `max_replay_entries`. Expired records are swept lazily.
   With `replay_state_path`, the cache survives restarts through a synced JSONL
@@ -73,17 +86,20 @@ what is fixed, partially mitigated, or left to external review, are in
 
 ```
 src/
-  policy.rs   strict TOML load, validation, allowlist/revocation, override detection
+  policy.rs   strict TOML load, validation, allowlist/revocation, deployment mode, method auth
   crypto.rs   ML-DSA-65 keygen/sign/verify, envelope v2, bounded replay guard + locked WAL
   audit.rs    locked hash-chained JSONL writer, anchored chain verifier
   proxy.rs    axum server, bounded upstream pool, TLS group enforcement,
               streaming relay limits, metrics, forwarding
-  main.rs     keygen / proxy / sign / audit-check CLI
+  main.rs     keygen / proxy / sign / audit-check / policy CLI
 tests/
   adversarial_harness.rs   live TLS mock upstream + proxy socket tests
 docs/
   ENVELOPE-V2.md           byte-level signed message specification
-  SECURITY-FINDINGS.md     0.3.0 review findings and remaining risk
+  IDENTITY-MODEL.md        key identity model, lifecycle, limitations
+  AUTHORIZATION.md         authorization layers, method gating, denial semantics
+  IMPLEMENTATION-LOG.md    change log with test results and open issues
+  SECURITY-FINDINGS.md     0.3.x review findings and remaining risk
   THREAT-MODEL.md          assets, attackers, trust boundaries
 ```
 
@@ -122,9 +138,13 @@ schema_version = 1
 allow_classical_fallback = false
 require_ml_dsa = true
 replay_window_secs = 300
+deployment_mode = "development"    # "secure" requires a non-empty allowed_key_sha3
 
 revoked_key_sha3 = []
-# allowed_key_sha3 = []            # empty = any non-revoked key
+# allowed_key_sha3 = []            # empty = any non-revoked key (development mode)
+# allowed_methods = [              # default: all standard MCP methods
+#   "initialize", "tools/list", "tools/call", "ping",
+# ]
 
 max_concurrent_requests = 64
 max_concurrent_streams = 32
@@ -170,7 +190,7 @@ cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-`cargo test --all-features` runs **53 unit tests and 38 integration tests**. The
+`cargo test --all-features` runs **64 unit tests and 38 integration tests**. The
 integration suite generates a private CA, starts a real rustls TLS mock upstream
 (JSON, duplicate-cookie, delayed SSE, stalled SSE, unbounded flood, and
 abort-on-reuse modes), runs the real `q-sentinel` binary on an ephemeral port,
@@ -240,6 +260,17 @@ warning: client-to-proxy traffic is not encrypted and q-sentinel does not
 authenticate client identity. Terminate TLS and authenticate clients in front
 of it if it is exposed beyond the host.
 
+Validate a policy and explain its decisions:
+
+```sh
+# Validate a policy file (useful in CI)
+q-sentinel policy validate --policy policy.toml
+
+# Explain the effective settings; optionally check a key or method
+q-sentinel policy explain --policy policy.toml --method tools/call
+q-sentinel policy explain --policy policy.toml --fingerprint aabb...64chars
+```
+
 Sign a request body and send it:
 
 ```sh
@@ -273,7 +304,7 @@ proxied; any other method returns `405`.
 |---|---|
 | `200` | Verified and forwarded |
 | `400` | Ambiguous framing, bad `Content-Length`, or absolute-form target |
-| `403` | Envelope, version, timestamp, signature, key, replay, path, or override rejection |
+| `403` | Envelope, version, timestamp, signature, key, replay, path, override, or method rejection |
 | `405` | Method other than `POST` |
 | `413` | Body exceeds `max_body_bytes` |
 | `429` | `max_concurrent_requests` in flight |
@@ -287,7 +318,7 @@ proxied; any other method returns `405`.
 zero-valued series always present.
 
 ```
-qsentinel_requests_total{outcome="ok"|"policy_override"|"sig_failure"|"replay"|"revoked"|"downgrade"|"upstream_error"|"body_too_large"|"method_not_allowed"|"replay_error"|"path_not_allowed"|"header_too_large"|"bad_framing"|"concurrency_limit"|"stream_capacity"}
+qsentinel_requests_total{outcome="ok"|"policy_override"|"sig_failure"|"replay"|"revoked"|"downgrade"|"upstream_error"|"body_too_large"|"method_not_allowed"|"replay_error"|"path_not_allowed"|"header_too_large"|"bad_framing"|"concurrency_limit"|"stream_capacity"|"jsonrpc_method_denied"}
 qsentinel_downgrade_blocks_total{reason="negotiated_group"}
 qsentinel_sig_failures_total{reason="missing_headers"|"malformed_headers"|"stale_timestamp"|"invalid_signature"|"revoked_key"|"key_not_allowed"|"unsupported_version"}
 qsentinel_replay_blocks_total
@@ -423,7 +454,13 @@ instead of two.
 
 - [`docs/ENVELOPE-V2.md`](docs/ENVELOPE-V2.md) — byte-level signed message,
   canonicalization, rejection rules, migration.
-- [`docs/SECURITY-FINDINGS.md`](docs/SECURITY-FINDINGS.md) — 0.3.0 findings,
+- [`docs/IDENTITY-MODEL.md`](docs/IDENTITY-MODEL.md) — key identity model,
+  lifecycle, limitations, planned improvements.
+- [`docs/AUTHORIZATION.md`](docs/AUTHORIZATION.md) — authorization layers,
+  method gating, denial semantics, what is not enforced.
+- [`docs/IMPLEMENTATION-LOG.md`](docs/IMPLEMENTATION-LOG.md) — change log
+  with test results, invariant verification, and open issues.
+- [`docs/SECURITY-FINDINGS.md`](docs/SECURITY-FINDINGS.md) — 0.3.x findings,
   fixed/partial/external classification, remaining risk.
 - [`docs/THREAT-MODEL.md`](docs/THREAT-MODEL.md) — assets, adversaries, trust
   boundaries, out-of-scope.
