@@ -25,6 +25,11 @@ enum Command {
         #[arg(long, default_value = "./keys")]
         out_dir: PathBuf,
     },
+    /// Policy inspection commands.
+    Policy {
+        #[command(subcommand)]
+        action: PolicyAction,
+    },
     /// Run the enforcing proxy.
     Proxy {
         /// Immutable policy document loaded once at startup.
@@ -78,6 +83,28 @@ enum Command {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum PolicyAction {
+    /// Validate a policy file and print a summary. Exits non-zero on any error.
+    Validate {
+        /// Policy file to validate.
+        #[arg(long, default_value = "./policy.toml")]
+        policy: PathBuf,
+    },
+    /// Explain the effective settings of a policy file.
+    Explain {
+        /// Policy file to explain.
+        #[arg(long, default_value = "./policy.toml")]
+        policy: PathBuf,
+        /// JSON-RPC method to check authorization for.
+        #[arg(long)]
+        method: Option<String>,
+        /// Key fingerprint (SHA3-256 hex) to check authorization for.
+        #[arg(long)]
+        fingerprint: Option<String>,
+    },
+}
+
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
@@ -90,6 +117,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.command {
         Command::Keygen { out_dir } => keygen(&out_dir),
+        Command::Policy { action } => policy_command(&action),
         Command::Proxy {
             policy,
             listen,
@@ -124,6 +152,94 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             println!("audit chain OK: {} entries", report.entries);
             println!("last hash: {}", report.last_hash);
+            Ok(())
+        }
+    }
+}
+
+fn policy_command(action: &PolicyAction) -> Result<(), Box<dyn std::error::Error>> {
+    match action {
+        PolicyAction::Validate { policy } => {
+            let p = Policy::load(policy)?;
+            println!("policy OK");
+            println!("  schema_version:    {}", p.schema_version());
+            println!("  deployment_mode:   {:?}", p.deployment_mode());
+            println!("  require_ml_dsa:    {}", p.require_ml_dsa());
+            println!(
+                "  allowed_keys:      {}",
+                if p.allowed_key_sha3().is_empty() {
+                    if p.is_secure_mode() {
+                        "NONE (secure mode: would reject all)".to_string()
+                    } else {
+                        "any (open allowlist in development mode)".to_string()
+                    }
+                } else {
+                    format!("{} fingerprint(s)", p.allowed_key_sha3().len())
+                }
+            );
+            println!("  revoked_keys:      {}", p.revoked_key_sha3().len());
+            println!(
+                "  allowed_methods:   {} method(s){}",
+                p.allowed_methods().len(),
+                if p.allowed_methods().is_empty() {
+                    " — ALL requests denied"
+                } else {
+                    ""
+                }
+            );
+            println!("  sha3_hex:          {}", p.sha3_hex());
+            Ok(())
+        }
+        PolicyAction::Explain {
+            policy,
+            method,
+            fingerprint,
+        } => {
+            let p = Policy::load(policy)?;
+            println!("policy: {}", policy.display());
+            println!("deployment_mode: {:?}", p.deployment_mode());
+            println!(
+                "trust: {}",
+                if p.is_secure_mode() {
+                    "secure — only explicitly listed keys are trusted"
+                } else {
+                    "development — any non-revoked key is trusted (open allowlist)"
+                }
+            );
+
+            if let Some(fp) = fingerprint {
+                let revoked = p.is_revoked(fp);
+                let allowed = p.is_key_allowed(fp);
+                println!("\nkey fingerprint: {fp}");
+                println!("  revoked:  {revoked}");
+                println!(
+                    "  allowed:  {allowed} — {}",
+                    match (revoked, allowed) {
+                        (true, _) => "DENIED (revoked)",
+                        (false, true) => "PERMITTED",
+                        (false, false) =>
+                            if p.allowed_key_sha3().is_empty() {
+                                "DENIED (secure mode: not in allowlist)"
+                            } else {
+                                "DENIED (not in allowed_key_sha3)"
+                            },
+                    }
+                );
+            }
+
+            if let Some(m) = method {
+                let permitted = p.is_method_allowed(m);
+                println!("\nJSON-RPC method: {m}");
+                println!(
+                    "  authorization: {} — {}",
+                    if permitted { "PERMITTED" } else { "DENIED" },
+                    if permitted {
+                        "method is in allowed_methods"
+                    } else {
+                        "method is NOT in allowed_methods"
+                    }
+                );
+            }
             Ok(())
         }
     }

@@ -11,13 +11,42 @@ require_ml_dsa = true
 # Requests whose timestamps drift outside this window are rejected.
 replay_window_secs = 300
 
+# Trust posture for key allowlisting.
+#
+# "development" (default): an empty allowed_key_sha3 accepts any non-revoked
+#   key. Suitable for local development only.
+#
+# "secure": an empty allowed_key_sha3 is a startup error; every agent key must
+#   be explicitly registered. Required for any non-local deployment.
+#
+# Change this to "secure" and populate allowed_key_sha3 before deploying.
+deployment_mode = "development"
+
 # SHA3-256 fingerprints of revoked ML-DSA-65 public keys, lowercase hex.
 # Revocation always wins over allowed_key_sha3.
 revoked_key_sha3 = []
 
-# Optional allowlist of trusted SHA3-256 public-key fingerprints.
-# Empty = any non-revoked key is accepted.
-# allowed_key_sha3 = []
+# Allowlist of trusted SHA3-256 public-key fingerprints. Run:
+#   q-sentinel keygen --out-dir ./keys
+# and use the printed fingerprint here.
+# In secure mode this list must be non-empty.
+# allowed_key_sha3 = [
+#   "aabbcc...64hexchars",
+# ]
+
+# JSON-RPC method names the proxy will forward after signature verification.
+# Unlisted methods are rejected (403) and audited before reaching the upstream.
+# Default: all standard MCP methods. Uncomment and restrict for tighter control.
+# allowed_methods = [
+#   "initialize",
+#   "tools/list",
+#   "tools/call",
+#   "resources/list",
+#   "resources/read",
+#   "prompts/list",
+#   "prompts/get",
+#   "ping",
+# ]
 
 # Maximum simultaneously in-flight proxy requests. Expensive work (signature
 # verification, body buffering) only happens while holding a slot.

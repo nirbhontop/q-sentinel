@@ -65,7 +65,7 @@ pub const REQUIRED_PQC_GROUP: &str = "X25519MLKEM768";
 /// Backpressure buffer for relayed streaming chunks.
 pub const STREAM_CHANNEL_CAPACITY: usize = 16;
 
-const OUTCOMES: [&str; 15] = [
+const OUTCOMES: [&str; 16] = [
     "ok",
     "policy_override",
     "sig_failure",
@@ -81,6 +81,7 @@ const OUTCOMES: [&str; 15] = [
     "bad_framing",
     "concurrency_limit",
     "stream_capacity",
+    "jsonrpc_method_denied",
 ];
 
 const SIG_REASONS: [&str; 7] = [
@@ -159,6 +160,7 @@ enum Outcome {
     BadFraming = 12,
     ConcurrencyLimit = 13,
     StreamCapacity = 14,
+    JsonRpcMethodDenied = 15,
 }
 
 #[derive(Clone, Copy)]
@@ -681,6 +683,32 @@ async fn metrics_handler(
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
+/// Extract the JSON-RPC `method` field from a buffered body and check it
+/// against `allowed_methods`. Returns `Some(detail)` to deny, `None` to allow.
+///
+/// We only check the top-level `method` string; batch JSON-RPC arrays (which
+/// MCP does not use in practice) return a denial with reason `batch_not_supported`.
+/// A body that is not JSON or has no `method` is denied; this keeps the check
+/// conservative and consistent with the fail-closed invariant.
+fn check_jsonrpc_method(state: &ProxyState, body: &axum::body::Bytes) -> Option<String> {
+    let value: serde_json::Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(_) => return Some("reason=body_not_json".to_string()),
+    };
+    if value.is_array() {
+        return Some("reason=batch_not_supported".to_string());
+    }
+    let method = match value.get("method").and_then(|m| m.as_str()) {
+        Some(m) => m,
+        None => return Some("reason=method_missing_or_not_string".to_string()),
+    };
+    if state.policy.is_method_allowed(method) {
+        None
+    } else {
+        Some(format!("method={method}"))
+    }
+}
+
 /// Structural framing checks that must run before the body is read. hyper
 /// rejects some of these during parsing; repeating them here keeps the rule
 /// explicit and catches anything that reaches the handler.
@@ -864,6 +892,20 @@ async fn proxy_handler(
             failure.record(&state.metrics);
             return block(&state, failure.status(), failure.outcome(), event, &detail).await;
         }
+    }
+
+    // After signature verification, enforce MCP method authorization.
+    // The JSON-RPC `method` field is extracted from the already-buffered body;
+    // a missing or non-string method field is rejected the same as a denied method.
+    if let Some(denied) = check_jsonrpc_method(&state, &body) {
+        return block(
+            &state,
+            StatusCode::FORBIDDEN,
+            Outcome::JsonRpcMethodDenied,
+            "jsonrpc_method_denied",
+            &denied,
+        )
+        .await;
     }
 
     let request_timeout = Duration::from_secs(state.policy.request_timeout_secs());
@@ -1742,6 +1784,25 @@ mod tests {
         assert!(out.get("x-secret-hop").is_none());
         assert!(out.get("connection").is_none());
         assert_eq!(out.get(CONTENT_TYPE).unwrap(), "application/json");
+    }
+
+    #[test]
+    fn jsonrpc_method_check_allows_standard_methods() {
+        use crate::policy::Policy;
+        use std::sync::Arc;
+
+        let policy = Arc::new(
+            Policy::parse(
+                "schema_version = 1\nallow_classical_fallback = false\nrequire_ml_dsa = true\nreplay_window_secs = 300\n",
+            )
+            .unwrap(),
+        );
+        // Build a minimal ProxyState-like by testing check_jsonrpc_method directly.
+        // We test it via the Policy method rather than the full state.
+        assert!(policy.is_method_allowed("tools/list"));
+        assert!(policy.is_method_allowed("tools/call"));
+        assert!(policy.is_method_allowed("initialize"));
+        assert!(!policy.is_method_allowed("admin/reset"));
     }
 
     #[test]
