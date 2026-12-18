@@ -97,3 +97,141 @@ pub fn envelope_message(context: &EnvelopeContext<'_>) -> Result<Vec<u8>, Crypto
     push_field(&mut message, &digest);
     Ok(message)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::{
+        MAX_CONTENT_TYPE_LEN, MAX_METHOD_LEN, MAX_PATH_LEN, MAX_QUERY_LEN, NONCE_LEN,
+    };
+
+    fn nonce() -> String {
+        "aa".repeat(NONCE_LEN)
+    }
+
+    fn base_ctx<'a>(nonce: &'a str) -> EnvelopeContext<'a> {
+        EnvelopeContext {
+            method: "POST",
+            path: "/mcp",
+            query: "",
+            content_type: "application/json",
+            timestamp: 1_700_000_000,
+            nonce,
+            body: b"{}",
+        }
+    }
+
+    // T: A1 — oversized fields are rejected before any allocation so an
+    // attacker cannot force a multi-MB Vec just by crafting a header value.
+    #[test]
+    fn oversized_fields_rejected_before_allocation() {
+        let nonce = nonce();
+        // method > MAX_METHOD_LEN
+        let big_method = "P".repeat(MAX_METHOD_LEN + 1);
+        assert!(envelope_message(&EnvelopeContext {
+            method: &big_method,
+            ..base_ctx(&nonce)
+        })
+        .is_err());
+
+        // path > MAX_PATH_LEN
+        let big_path = "/".to_string() + &"a".repeat(MAX_PATH_LEN);
+        assert!(envelope_message(&EnvelopeContext {
+            path: &big_path,
+            ..base_ctx(&nonce)
+        })
+        .is_err());
+
+        // query > MAX_QUERY_LEN
+        let big_query = "a".repeat(MAX_QUERY_LEN + 1);
+        assert!(envelope_message(&EnvelopeContext {
+            query: &big_query,
+            ..base_ctx(&nonce)
+        })
+        .is_err());
+
+        // content-type > MAX_CONTENT_TYPE_LEN
+        let big_ct = "a".repeat(MAX_CONTENT_TYPE_LEN + 1);
+        assert!(envelope_message(&EnvelopeContext {
+            content_type: &big_ct,
+            ..base_ctx(&nonce)
+        })
+        .is_err());
+    }
+
+    // T: A1 — the canonical message always begins with the v2 domain tag so a
+    // v1 or unknown-version signed blob cannot be substituted without the tag
+    // making the two messages distinct.
+    #[test]
+    fn canonical_message_starts_with_domain_tag() {
+        let nonce = nonce();
+        let msg = envelope_message(&base_ctx(&nonce)).unwrap();
+        assert!(
+            msg.starts_with(DOMAIN),
+            "canonical message does not start with the v2 domain tag"
+        );
+    }
+
+    // T: A1 — a nonce with a valid hex value but wrong length is rejected.
+    #[test]
+    fn nonce_wrong_length_rejected() {
+        let short = "aabb";
+        let short_nonce = nonce();
+        assert!(envelope_message(&EnvelopeContext {
+            nonce: short,
+            ..base_ctx(&short_nonce)
+        })
+        .is_err());
+        // Exactly one byte over — still rejected.
+        let long = "aa".repeat(NONCE_LEN + 1);
+        let long_nonce = nonce();
+        assert!(envelope_message(&EnvelopeContext {
+            nonce: &long,
+            ..base_ctx(&long_nonce)
+        })
+        .is_err());
+    }
+
+    // T: A1 — a path that embeds a '?' is rejected; it cannot smuggle a query
+    // into the path field and get a different canonical message than expected.
+    #[test]
+    fn path_with_embedded_query_rejected() {
+        let nonce = nonce();
+        assert!(envelope_message(&EnvelopeContext {
+            path: "/mcp?injected=1",
+            ..base_ctx(&nonce)
+        })
+        .is_err());
+    }
+
+    // T: A1 — ASCII control bytes are rejected in every text field.
+    #[test]
+    fn control_bytes_rejected_in_all_text_fields() {
+        let nonce = nonce();
+        for field in ["\x00POST", "POST\x1f"] {
+            assert!(
+                envelope_message(&EnvelopeContext {
+                    method: field,
+                    ..base_ctx(&nonce)
+                })
+                .is_err(),
+                "control byte in method was accepted: {field:?}"
+            );
+        }
+        assert!(envelope_message(&EnvelopeContext {
+            path: "/mcp\x00",
+            ..base_ctx(&nonce)
+        })
+        .is_err());
+        assert!(envelope_message(&EnvelopeContext {
+            query: "a\x00b",
+            ..base_ctx(&nonce)
+        })
+        .is_err());
+        assert!(envelope_message(&EnvelopeContext {
+            content_type: "application/json\x00",
+            ..base_ctx(&nonce)
+        })
+        .is_err());
+    }
+}

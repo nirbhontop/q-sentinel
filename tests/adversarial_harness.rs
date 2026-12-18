@@ -2107,3 +2107,214 @@ async fn test_measures_proxy_overhead() {
         "median latency unexpectedly high: {median} us"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Phase 3 adversarial gap tests
+// ---------------------------------------------------------------------------
+
+/// T: A1 / invariant 2 — `allowed_methods` is enforced after signature
+/// verification. A validly-signed request for a non-listed method is blocked
+/// with `jsonrpc_method_denied` before any upstream connection is opened.
+#[tokio::test]
+async fn test_blocks_jsonrpc_method_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    // allowed_methods is left at the default; "admin/reset" is not in the list.
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+
+    let denied_body = br#"{"jsonrpc":"2.0","id":1,"method":"admin/reset","params":{}}"#;
+    let headers = sign_headers(&keypair, denied_body);
+    let (status, response) = post(proxy.addr, &headers, denied_body).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "response: {response}");
+    assert!(
+        response.contains("jsonrpc_method_denied"),
+        "unexpected response: {response}"
+    );
+
+    // Upstream must never see the denied request.
+    assert!(upstream.received().is_empty());
+
+    // Allowed method still passes.
+    let allowed_body = br#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+    let headers = sign_headers(&keypair, allowed_body);
+    let (status, response) = post(proxy.addr, &headers, allowed_body).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "allowed method was blocked: {response}"
+    );
+
+    wait_until_audited(&proxy.audit_path, 1).await;
+    assert_eq!(
+        audit_events(&proxy.audit_path),
+        vec!["jsonrpc_method_denied"]
+    );
+    verify_chain(&proxy.audit_path).unwrap();
+
+    let metrics = get_metrics(proxy.addr).await;
+    assert_eq!(
+        metric(
+            &metrics,
+            "qsentinel_requests_total{outcome=\"jsonrpc_method_denied\"}"
+        ),
+        1
+    );
+}
+
+/// T: A1 — a hex signature header that is one byte short (truncated) is
+/// rejected as a malformed header; the proxy must not attempt to parse a
+/// partial signature.
+#[tokio::test]
+async fn test_blocks_truncated_signature_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+
+    // Strip one hex character from the sig header so its byte length is wrong.
+    let headers: Vec<(String, String)> = sign_headers(&keypair, BODY)
+        .into_iter()
+        .map(|(name, value)| {
+            if name.eq_ignore_ascii_case("x-qsentinel-sig") {
+                let mut truncated = value.clone();
+                truncated.pop();
+                (name, truncated)
+            } else {
+                (name, value)
+            }
+        })
+        .collect();
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "response: {response}");
+    assert!(
+        response.contains("envelope_headers_malformed"),
+        "unexpected response: {response}"
+    );
+    assert!(upstream.received().is_empty());
+    verify_chain(&proxy.audit_path).unwrap();
+}
+
+/// T: A1 — a pubkey header with trailing garbage (one extra hex byte) is
+/// rejected before the key is decoded.
+#[tokio::test]
+async fn test_blocks_pubkey_header_with_trailing_garbage() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+
+    let headers: Vec<(String, String)> = sign_headers(&keypair, BODY)
+        .into_iter()
+        .map(|(name, value)| {
+            if name.eq_ignore_ascii_case("x-qsentinel-pubkey") {
+                (name, format!("{value}ab"))
+            } else {
+                (name, value)
+            }
+        })
+        .collect();
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "response: {response}");
+    assert!(
+        response.contains("envelope_headers_malformed"),
+        "unexpected response: {response}"
+    );
+    assert!(upstream.received().is_empty());
+}
+
+/// T: A1 — duplicate envelope headers (two `X-QSentinel-Sig` values) are
+/// rejected; `single_header` enforces exactly-one semantics so an attacker
+/// cannot inject a second value to confuse parsing.
+#[tokio::test]
+async fn test_blocks_duplicate_envelope_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+
+    // Build the standard signed headers and then append a duplicate sig header.
+    let mut headers = sign_headers(&keypair, BODY);
+    let dup_sig = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-qsentinel-sig"))
+        .map(|(_, value)| ("X-QSentinel-Sig".to_string(), value.clone()))
+        .unwrap();
+    headers.push(dup_sig);
+
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "response: {response}");
+    assert!(
+        response.contains("envelope_headers_malformed"),
+        "unexpected response: {response}"
+    );
+    assert!(upstream.received().is_empty());
+}
+
+/// T: A5 / invariant 7 — `deployment_mode = "secure"` with an empty
+/// `allowed_key_sha3` list must refuse to start rather than silently accepting
+/// any key. This validates the fail-closed startup invariant.
+#[tokio::test]
+async fn test_secure_mode_empty_allowlist_refuses_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    std::fs::create_dir_all(dir.path()).unwrap();
+    let policy_path = dir.path().join("policy_secure.toml");
+    // secure mode with no allowed keys — must be a startup error.
+    std::fs::write(
+        &policy_path,
+        format!(
+            "schema_version = 1\n\
+             allow_classical_fallback = false\n\
+             require_ml_dsa = true\n\
+             replay_window_secs = 300\n\
+             deployment_mode = \"secure\"\n\
+             allowed_key_sha3 = []\n\
+             upstream_ca_pem = \"{}\"\n",
+            upstream.ca_pem.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(BIN)
+        .arg("proxy")
+        .arg("--policy")
+        .arg(&policy_path)
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--upstream")
+        .arg(format!("https://127.0.0.1:{}", upstream.addr.port()))
+        .arg("--audit-log")
+        .arg(dir.path().join("audit.jsonl"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn q-sentinel proxy");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(
+                !status.success(),
+                "secure mode with empty allowlist was accepted"
+            );
+            let stderr = child
+                .stderr
+                .take()
+                .map(std::io::read_to_string)
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            assert!(
+                stderr.contains("allowed_key_sha3") || stderr.contains("secure"),
+                "unexpected refusal message: {stderr}"
+            );
+            return;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("proxy did not refuse secure mode with empty allowlist");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
