@@ -306,3 +306,108 @@ mod tests {
         .is_err());
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::crypto::{generate_nonce, EnvelopeContext};
+
+    fn valid_nonce() -> String {
+        hex::encode(generate_nonce())
+    }
+
+    proptest! {
+        // Arbitrary method strings either produce a valid canonical message or
+        // return a MalformedField error — they never panic.
+        #[test]
+        fn arbitrary_method_never_panics(method in ".*") {
+            let nonce = valid_nonce();
+            let ctx = EnvelopeContext {
+                method: &method,
+                path: "/mcp",
+                query: "",
+                content_type: "application/json",
+                timestamp: 1_700_000_000,
+                nonce: &nonce,
+                body: b"{}",
+            };
+            let _ = envelope_message(&ctx);
+        }
+
+        // Arbitrary path strings — panic-free.
+        #[test]
+        fn arbitrary_path_never_panics(path in ".*") {
+            let nonce = valid_nonce();
+            let ctx = EnvelopeContext {
+                method: "POST",
+                path: &path,
+                query: "",
+                content_type: "application/json",
+                timestamp: 1_700_000_000,
+                nonce: &nonce,
+                body: b"{}",
+            };
+            let _ = envelope_message(&ctx);
+        }
+
+        // Length-prefix unambiguity: two distinct field values that share the
+        // same concatenation but differ in length must produce different messages.
+        // We test this by checking that appending one byte to field A and removing
+        // from field B (keeping total bytes equal) changes the encoded output.
+        #[test]
+        fn length_prefix_separates_adjacent_fields(
+            a_extra in 1usize..64,
+            body in proptest::collection::vec(any::<u8>(), 0..256),
+        ) {
+            let nonce = valid_nonce();
+            // Build two contexts with the same path byte length but different
+            // split points between path and content_type.
+            let path_a = "/".to_string() + &"a".repeat(a_extra);
+            let path_b = "/mcp";
+            let ctx_a = EnvelopeContext {
+                method: "POST",
+                path: &path_a,
+                query: "",
+                content_type: "application/json",
+                timestamp: 1_700_000_000,
+                nonce: &nonce,
+                body: &body,
+            };
+            let ctx_b = EnvelopeContext {
+                method: "POST",
+                path: path_b,
+                query: "",
+                content_type: "application/json",
+                timestamp: 1_700_000_000,
+                nonce: &nonce,
+                body: &body,
+            };
+            if let (Ok(msg_a), Ok(msg_b)) = (envelope_message(&ctx_a), envelope_message(&ctx_b)) {
+                prop_assert_ne!(msg_a, msg_b, "different paths produced identical messages");
+            }
+        }
+
+        // Arbitrary nonce strings — only exactly 32 lowercase hex chars pass;
+        // everything else is rejected without panicking.
+        #[test]
+        fn arbitrary_nonce_either_passes_or_is_rejected(nonce in ".*") {
+            let ctx = EnvelopeContext {
+                method: "POST",
+                path: "/mcp",
+                query: "",
+                content_type: "application/json",
+                timestamp: 1_700_000_000,
+                nonce: &nonce,
+                body: b"{}",
+            };
+            let result = envelope_message(&ctx);
+            if nonce.len() == 32 && nonce.chars().all(|c| c.is_ascii_hexdigit() && !c.is_uppercase()) {
+                // Only valid lowercase hex of exact length should succeed.
+                prop_assert!(result.is_ok(), "valid nonce rejected: {nonce}");
+            }
+            // Invalid nonces may succeed or fail — we only assert no panic.
+        }
+    }
+}

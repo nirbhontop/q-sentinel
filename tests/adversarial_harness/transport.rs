@@ -526,7 +526,7 @@ async fn test_metrics_endpoint_counts_outcomes() {
     assert!(metrics.contains("qsentinel_audit_failures_total 0"));
 }
 
-// — chunked client needed for oversized body test —
+// â€" chunked client needed for oversized body test â€"
 
 #[tokio::test]
 async fn test_chunked_oversized_body_rejected_413() {
@@ -571,4 +571,59 @@ async fn test_chunked_oversized_body_rejected_413() {
         audit_text(&proxy.audit_path)
     );
     verify_chain(&proxy.audit_path).unwrap();
+}
+
+/// F8 — `max_concurrent_requests = 1` returns 429 for a second in-flight
+/// request rather than processing it. `SlowJson` delays the upstream response
+/// by 2 s, keeping the request-concurrency permit held the whole time.
+#[tokio::test]
+async fn test_concurrency_limit_returns_429() {
+    use bytes::Bytes;
+    use http_body_util::Full;
+
+    let dir = tempfile::tempdir().unwrap();
+    // SlowJson delays the whole upstream response so the permit is held 2 s.
+    let upstream = start_upstream_mode(dir.path(), true, Mode::SlowJson { delay_ms: 2_000 }).await;
+    let keypair = run_keygen(dir.path());
+    // max_concurrent_streams set high so it does not interfere.
+    let proxy = start_proxy_with(
+        dir.path(),
+        &upstream,
+        &[],
+        "max_concurrent_requests = 1\nmax_concurrent_streams = 1\n",
+    );
+
+    // First request: upstream takes 2 s to reply — holds the request permit.
+    let headers = sign_headers(&keypair, BODY);
+    let first_request = request_builder(proxy.addr, "/mcp", None, "application/json", &headers)
+        .body(Full::new(Bytes::copy_from_slice(BODY)))
+        .unwrap();
+    let first_future = tokio::spawn(async move { client().request(first_request).await });
+
+    // Give the first request time to reach the upstream (but not get a reply).
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    // Second request: should be rejected immediately with 429.
+    let headers = sign_headers(&keypair, BODY);
+    let (status, response) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "second request should be rate-limited: {response}"
+    );
+    assert!(
+        response.contains("concurrency_limit"),
+        "unexpected response: {response}"
+    );
+
+    let metrics = get_metrics(proxy.addr).await;
+    assert_eq!(
+        metric(
+            &metrics,
+            "qsentinel_requests_total{outcome=\"concurrency_limit\"}"
+        ),
+        1
+    );
+
+    first_future.abort();
 }

@@ -33,6 +33,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 
 const GENESIS_HASH: [u8; 32] = [0u8; 32];
@@ -255,7 +256,13 @@ pub fn verify_chain(path: impl AsRef<Path>) -> Result<AuditReport, AuditError> {
                 reason: format!("expected seq {expected_seq}, found {}", entry.seq),
             });
         }
-        if entry.prev_hash != hex::encode(expected_prev) {
+        if entry
+            .prev_hash
+            .as_bytes()
+            .ct_eq(hex::encode(expected_prev).as_bytes())
+            .unwrap_u8()
+            == 0
+        {
             return Err(AuditError::BrokenChain {
                 line: line_number,
                 reason: "prev_hash does not match the previous entry".into(),
@@ -268,7 +275,13 @@ pub fn verify_chain(path: impl AsRef<Path>) -> Result<AuditReport, AuditError> {
             &entry.event,
             &entry.detail,
         );
-        if entry.hash != hex::encode(recomputed) {
+        if entry
+            .hash
+            .as_bytes()
+            .ct_eq(hex::encode(recomputed).as_bytes())
+            .unwrap_u8()
+            == 0
+        {
             return Err(AuditError::BrokenChain {
                 line: line_number,
                 reason: "recomputed hash does not match the recorded hash".into(),

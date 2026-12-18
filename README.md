@@ -190,27 +190,18 @@ cargo fmt --check
 cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-`cargo test --all-features` runs **64 unit tests and 38 integration tests**. The
-integration suite generates a private CA, starts a real rustls TLS mock upstream
-(JSON, duplicate-cookie, delayed SSE, stalled SSE, unbounded flood, and
-abort-on-reuse modes), runs the real `q-sentinel` binary on an ephemeral port,
-and drives it over TCP. Nothing is mocked inside the enforcement path.
+`cargo test --release` runs **73 unit tests and 44 adversarial integration tests**.
+The integration suite generates a private CA, starts a real rustls TLS mock
+upstream (JSON, slow-JSON, duplicate-cookie, delayed SSE, stalled SSE,
+unbounded flood, and abort-on-reuse modes), runs the real `q-sentinel` binary on
+an ephemeral port, and drives it over TCP. Nothing is mocked inside the
+enforcement path. Tests are split by threat scope into sub-modules under
+`tests/adversarial_harness/`.
 
-The 38 integration tests:
+The 44 adversarial tests (grouped by module):
 
+**transport** — connection pooling, streaming, rate-limiting, metrics
 - `test_valid_pqc_and_ml_dsa_passes`
-- `test_blocks_classical_tls_downgrade`
-- `test_blocks_prompt_injected_header_override`
-- `test_blocks_tampered_jsonrpc_payload`
-- `test_blocks_method_substitution`
-- `test_blocks_path_query_and_content_type_substitution`
-- `test_blocks_unapproved_path_before_verification`
-- `test_explicit_path_allowlist_permits_listed_endpoint`
-- `test_blocks_replay_attack`
-- `test_blocks_revoked_key`
-- `test_blocks_wrong_envelope_version`
-- `test_blocks_validly_signed_stale_timestamp`
-- `test_sign_command_emits_verifiable_headers`
 - `test_pool_reuses_verified_connections`
 - `test_pool_evicts_connection_after_idle_timeout`
 - `test_ambiguous_send_is_not_retried`
@@ -221,21 +212,51 @@ The 38 integration tests:
 - `test_global_stream_limit_rejects_excess_stream`
 - `test_client_cancellation_is_audited`
 - `test_duplicate_set_cookie_headers_are_preserved`
+- `test_measures_proxy_overhead`
+- `test_metrics_endpoint_counts_outcomes`
+- `test_chunked_oversized_body_rejected_413`
+- `test_concurrency_limit_returns_429`
+
+**downgrade** — TLS group enforcement
+- `test_blocks_classical_tls_downgrade`
 - `test_mismatched_upstream_ca_fails_handshake`
-- `test_ambiguous_framing_never_reaches_upstream`
-- `test_oversized_header_block_rejected`
+
+**forged_identity** — envelope and signature attacks
+- `test_blocks_prompt_injected_header_override`
+- `test_blocks_tampered_jsonrpc_payload`
+- `test_blocks_method_substitution`
+- `test_blocks_path_query_and_content_type_substitution`
+- `test_blocks_wrong_envelope_version`
+- `test_blocks_validly_signed_stale_timestamp`
+- `test_sign_command_emits_verifiable_headers`
+- `test_blocks_truncated_signature_header`
+- `test_blocks_pubkey_header_with_trailing_garbage`
+- `test_blocks_duplicate_envelope_header`
+
+**replay** — nonce WAL and replay guard
+- `test_blocks_replay_attack`
 - `test_concurrent_duplicate_nonces_accept_exactly_one`
 - `test_replay_state_survives_restart`
-- `test_key_allowlist_and_revocation_precedence`
-- `test_remote_listen_requires_explicit_flag`
-- `test_chunked_oversized_body_rejected_413`
 - `test_nonce_case_and_cache_exhaustion`
+
+**framing_bounds** — oversized / malformed framing
+- `test_ambiguous_framing_never_reaches_upstream`
+- `test_oversized_header_block_rejected`
+- `test_rejects_oversized_request_before_reading`
+- `test_remote_listen_requires_explicit_flag`
+
+**policy_bypass** — policy enforcement and revocation
+- `test_blocks_unapproved_path_before_verification`
+- `test_explicit_path_allowlist_permits_listed_endpoint`
+- `test_blocks_revoked_key`
+- `test_key_allowlist_and_revocation_precedence`
+- `test_blocks_jsonrpc_method_denied`
+- `test_secure_mode_empty_allowlist_refuses_startup`
+
+**audit_fail_closed** — hash-chained audit log integrity
 - `test_tampered_audit_log_blocks_proxy_startup`
 - `test_blank_audit_line_is_rejected`
 - `test_audit_check_requires_matching_anchor`
-- `test_metrics_endpoint_counts_outcomes`
-- `test_rejects_oversized_request_before_reading`
-- `test_measures_proxy_overhead`
 
 ## Usage
 
