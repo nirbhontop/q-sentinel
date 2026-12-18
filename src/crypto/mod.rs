@@ -22,6 +22,15 @@
 //! public), so verification is delegated to the FIPS 204 implementation and
 //! revocation side checks use constant-time comparison.
 
+pub mod envelope;
+pub mod kem;
+pub mod keys;
+pub mod sig;
+
+pub use envelope::envelope_message;
+pub use keys::{body_digest, fingerprint};
+pub use sig::{verify_signature, EnvelopeKeypair};
+
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -29,16 +38,10 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
-use ml_dsa::{
-    EncodedSignature, EncodedVerifyingKey, Generate, Keypair, MlDsa65, Signature as MlDsaSignature,
-    Signer, SigningKey, Verifier, VerifyingKey,
-};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha3::{Digest, Sha3_256};
 use thiserror::Error;
-use zeroize::Zeroize;
 
 /// Header carrying the hex-encoded detached ML-DSA-65 signature.
 pub const SIG_HEADER: &str = "x-qsentinel-sig";
@@ -65,8 +68,6 @@ pub const MAX_METHOD_LEN: usize = 16;
 pub const MAX_PATH_LEN: usize = 2048;
 pub const MAX_QUERY_LEN: usize = 4096;
 pub const MAX_CONTENT_TYPE_LEN: usize = 256;
-
-const DOMAIN: &[u8] = b"q-sentinel-envelope-v2\n";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum CryptoError {
@@ -96,226 +97,6 @@ pub struct EnvelopeContext<'a> {
     pub timestamp: u64,
     pub nonce: &'a str,
     pub body: &'a [u8],
-}
-
-/// A generated ML-DSA-65 keypair. The seed is the only secret; the verifying
-/// key is stored encoded exactly as it travels in the header.
-pub struct EnvelopeKeypair {
-    seed: [u8; ML_DSA_65_SEED_LEN],
-    verifying_key: Vec<u8>,
-}
-
-impl Drop for EnvelopeKeypair {
-    fn drop(&mut self) {
-        self.seed.zeroize();
-    }
-}
-
-impl EnvelopeKeypair {
-    pub fn generate() -> Self {
-        let signing_key = SigningKey::<MlDsa65>::generate();
-        let exported = signing_key.to_seed();
-        let mut seed = [0u8; ML_DSA_65_SEED_LEN];
-        seed.copy_from_slice(exported.as_slice());
-        Self {
-            seed,
-            verifying_key: signing_key.verifying_key().encode().to_vec(),
-        }
-    }
-
-    pub fn from_seed(seed: &[u8]) -> Result<Self, CryptoError> {
-        let seed: [u8; ML_DSA_65_SEED_LEN] =
-            seed.try_into().map_err(|_| CryptoError::SeedLength)?;
-        let signing_key = SigningKey::<MlDsa65>::from_seed((&seed).into());
-        Ok(Self {
-            seed,
-            verifying_key: signing_key.verifying_key().encode().to_vec(),
-        })
-    }
-
-    pub fn seed_hex(&self) -> String {
-        hex::encode(self.seed)
-    }
-
-    pub fn public_key_hex(&self) -> String {
-        hex::encode(&self.verifying_key)
-    }
-
-    pub fn public_key(&self) -> &[u8] {
-        &self.verifying_key
-    }
-
-    pub fn fingerprint_sha3(&self) -> String {
-        fingerprint(&self.verifying_key)
-    }
-
-    /// Sign one canonical request envelope.
-    pub fn sign(&self, context: &EnvelopeContext<'_>) -> Result<Vec<u8>, CryptoError> {
-        let signing_key = SigningKey::<MlDsa65>::from_seed((&self.seed).into());
-        let message = envelope_message(context)?;
-        Ok(signing_key.sign(&message).encode().to_vec())
-    }
-
-    pub fn verify(
-        &self,
-        context: &EnvelopeContext<'_>,
-        signature: &[u8],
-    ) -> Result<(), CryptoError> {
-        verify_signature(&self.verifying_key, context, signature)
-    }
-}
-
-/// SHA3-256 of the raw public key bytes, hex encoded. This is the identifier
-/// used by `revoked_key_sha3` policy entries.
-pub fn fingerprint(public_key: &[u8]) -> String {
-    hex::encode(Sha3_256::digest(public_key))
-}
-
-/// SHA3-256 of a request body, as bound into the signed message.
-pub fn body_digest(body: &[u8]) -> [u8; 32] {
-    Sha3_256::digest(body).into()
-}
-
-fn push_field(message: &mut Vec<u8>, bytes: &[u8]) {
-    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-    message.extend_from_slice(&len.to_be_bytes());
-    message.extend_from_slice(bytes);
-}
-
-fn canonical_method(method: &str) -> Result<String, CryptoError> {
-    if method.is_empty() || method.len() > MAX_METHOD_LEN {
-        return Err(CryptoError::MalformedField("method length"));
-    }
-    let upper = method.to_ascii_uppercase();
-    if !upper.bytes().all(|byte| byte.is_ascii_uppercase()) {
-        return Err(CryptoError::MalformedField("method characters"));
-    }
-    Ok(upper)
-}
-
-fn canonical_path(path: &str) -> Result<&str, CryptoError> {
-    if !path.starts_with('/') || path.len() > MAX_PATH_LEN {
-        return Err(CryptoError::MalformedField("path"));
-    }
-    if path.contains(['?', '#']) || path.bytes().any(|byte| byte.is_ascii_control()) {
-        return Err(CryptoError::MalformedField("path characters"));
-    }
-    Ok(path)
-}
-
-fn canonical_query(query: &str) -> Result<&str, CryptoError> {
-    if query.len() > MAX_QUERY_LEN || query.starts_with('?') || query.contains('#') {
-        return Err(CryptoError::MalformedField("query"));
-    }
-    if query.bytes().any(|byte| byte.is_ascii_control()) {
-        return Err(CryptoError::MalformedField("query characters"));
-    }
-    Ok(query)
-}
-
-fn canonical_content_type(content_type: &str) -> Result<&str, CryptoError> {
-    if content_type.is_empty() || content_type.len() > MAX_CONTENT_TYPE_LEN {
-        return Err(CryptoError::MalformedField("content-type length"));
-    }
-    if content_type
-        .bytes()
-        .any(|byte| byte.is_ascii_control() || !byte.is_ascii())
-    {
-        return Err(CryptoError::MalformedField("content-type characters"));
-    }
-    Ok(content_type)
-}
-
-fn canonical_nonce(nonce_hex: &str) -> Result<String, CryptoError> {
-    if nonce_hex.len() != NONCE_HEX_LEN {
-        return Err(CryptoError::MalformedField("nonce length"));
-    }
-    let bytes = hex::decode(nonce_hex).map_err(|_| CryptoError::MalformedField("nonce hex"))?;
-    if bytes.len() != NONCE_LEN {
-        return Err(CryptoError::MalformedField("nonce length"));
-    }
-    Ok(hex::encode(bytes))
-}
-
-/// Build the canonical signed message for envelope v2.
-pub fn envelope_message(context: &EnvelopeContext<'_>) -> Result<Vec<u8>, CryptoError> {
-    let method = canonical_method(context.method)?;
-    let path = canonical_path(context.path)?;
-    let query = canonical_query(context.query)?;
-    let content_type = canonical_content_type(context.content_type)?;
-    let nonce = canonical_nonce(context.nonce)?;
-    let timestamp = context.timestamp.to_string();
-    let digest = body_digest(context.body);
-
-    let mut message = Vec::with_capacity(
-        DOMAIN.len()
-            + 7 * 4
-            + method.len()
-            + path.len()
-            + query.len()
-            + content_type.len()
-            + timestamp.len()
-            + nonce.len()
-            + digest.len(),
-    );
-    message.extend_from_slice(DOMAIN);
-    push_field(&mut message, method.as_bytes());
-    push_field(&mut message, path.as_bytes());
-    push_field(&mut message, query.as_bytes());
-    push_field(&mut message, content_type.as_bytes());
-    push_field(&mut message, timestamp.as_bytes());
-    push_field(&mut message, nonce.as_bytes());
-    push_field(&mut message, &digest);
-    Ok(message)
-}
-
-const KEY_CACHE_CAP: usize = 64;
-
-type KeyCache = Mutex<HashMap<Vec<u8>, std::sync::Arc<VerifyingKey<MlDsa65>>>>;
-
-/// Decoding a verifying key expands the public matrix, which costs a real
-/// slice of each verification. Callers reuse a handful of keys, so decoded keys
-/// are cached (bounded; cleared when full so attacker-chosen keys cannot grow
-/// memory). The cache holds public data only and never changes a verdict.
-fn cached_verifying_key(
-    public_key: &[u8],
-) -> Result<std::sync::Arc<VerifyingKey<MlDsa65>>, CryptoError> {
-    static CACHE: std::sync::OnceLock<KeyCache> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(map) = cache.lock() {
-        if let Some(key) = map.get(public_key) {
-            return Ok(std::sync::Arc::clone(key));
-        }
-    }
-    let encoded_key = EncodedVerifyingKey::<MlDsa65>::try_from(public_key)
-        .map_err(|_| CryptoError::PublicKeyLength)?;
-    let key = std::sync::Arc::new(VerifyingKey::<MlDsa65>::decode(&encoded_key));
-    if let Ok(mut map) = cache.lock() {
-        if map.len() >= KEY_CACHE_CAP {
-            map.clear();
-        }
-        map.insert(public_key.to_vec(), std::sync::Arc::clone(&key));
-    }
-    Ok(key)
-}
-
-/// Verify a detached ML-DSA-65 signature over the canonical v2 envelope.
-pub fn verify_signature(
-    public_key: &[u8],
-    context: &EnvelopeContext<'_>,
-    signature: &[u8],
-) -> Result<(), CryptoError> {
-    let verifying_key = cached_verifying_key(public_key)?;
-
-    let encoded_signature = EncodedSignature::<MlDsa65>::try_from(signature)
-        .map_err(|_| CryptoError::SignatureLength)?;
-    let signature = MlDsaSignature::<MlDsa65>::decode(&encoded_signature)
-        .ok_or(CryptoError::SignatureEncoding)?;
-
-    let message = envelope_message(context)?;
-    verifying_key
-        .verify(&message, &signature)
-        .map_err(|_| CryptoError::InvalidSignature)
 }
 
 /// Generate a fresh 16-byte nonce with the operating system CSPRNG.
@@ -856,39 +637,6 @@ mod tests {
     }
 
     #[test]
-    fn wrong_key_and_bad_lengths_are_rejected() {
-        let signer = keypair();
-        let other = keypair();
-        let nonce = hex::encode(generate_nonce());
-        let ctx = context(b"x", &nonce);
-        let signature = signer.sign(&ctx).unwrap();
-        assert_eq!(
-            other.verify(&ctx, &signature),
-            Err(CryptoError::InvalidSignature)
-        );
-        assert_eq!(
-            verify_signature(&[0u8; 10], &ctx, &signature),
-            Err(CryptoError::PublicKeyLength)
-        );
-        assert_eq!(
-            signer.verify(&ctx, &[0u8; 5]),
-            Err(CryptoError::SignatureLength)
-        );
-    }
-
-    #[test]
-    fn seed_roundtrip_is_stable() {
-        let original = keypair();
-        let restored =
-            EnvelopeKeypair::from_seed(&hex::decode(original.seed_hex()).unwrap()).unwrap();
-        assert_eq!(original.public_key_hex(), restored.public_key_hex());
-        assert_eq!(original.fingerprint_sha3(), restored.fingerprint_sha3());
-        assert_eq!(original.fingerprint_sha3().len(), 64);
-        assert_eq!(original.public_key().len(), ML_DSA_65_VERIFYING_KEY_LEN);
-        assert!(EnvelopeKeypair::from_seed(&[1u8; 31]).is_err());
-    }
-
-    #[test]
     fn uppercase_nonce_canonicalizes_in_the_signed_message() {
         let upper = "AABBCCDDEEFF00112233445566778899";
         let lower = upper.to_ascii_lowercase();
@@ -1108,24 +856,6 @@ mod tests {
                 .count(),
             15
         );
-    }
-
-    #[test]
-    fn verify_cost_is_measured_not_guessed() {
-        let keypair = keypair();
-        let nonce = hex::encode(generate_nonce());
-        let body = br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
-        let ctx = context(body, &nonce);
-        let signature = keypair.sign(&ctx).unwrap();
-
-        let iterations = 200;
-        let started = std::time::Instant::now();
-        for _ in 0..iterations {
-            keypair.verify(&ctx, &signature).unwrap();
-        }
-        let per_verify_us = started.elapsed().as_micros() as f64 / iterations as f64;
-        println!("ML-DSA-65 verify: {per_verify_us:.1} us/op over {iterations} ops");
-        assert!(per_verify_us < 100_000.0);
     }
 }
 
