@@ -13,14 +13,22 @@ envelope v2. Do not change the signed message layout without updating
 ## Layout
 
 ```
-src/policy.rs   strict TOML policy, allowlist/revocation, override detection
-src/crypto.rs   ML-DSA-65 sign/verify, envelope v2, bounded replay guard + WAL
-src/audit.rs    locked SHA3-256 hash-chained JSONL audit log
-src/proxy.rs    axum server, upstream pool, TLS group enforcement, streaming
-src/main.rs     CLI: keygen, proxy, sign, audit-check
-tests/adversarial_harness.rs   live TLS mock upstream and proxy socket tests
-site/index.html static project page (served by Vercel, see below)
-docs/           envelope spec, threat model, security findings
+src/policy.rs          strict TOML policy, allowlist/revocation, override detection
+src/crypto/mod.rs      constants, CryptoError, EnvelopeContext, generate_nonce, unix_now
+src/crypto/envelope.rs envelope v2 canonical message builder
+src/crypto/keys.rs     body_digest, fingerprint helpers
+src/crypto/replay.rs   ReplayGuard — nonce WAL, TTL eviction, group-commit fsync
+src/crypto/sig.rs      EnvelopeKeypair, verify_signature (ML-DSA-65)
+src/crypto/kem.rs      KEM / TLS group helpers
+src/audit.rs           locked SHA3-256 hash-chained JSONL audit log
+src/proxy/             axum server, upstream pool, TLS group enforcement, streaming
+src/main.rs            CLI: keygen, proxy, sign, audit-check
+tests/adversarial_harness.rs         thin entry point (uses #[path] to load submodules)
+tests/adversarial_harness/helpers.rs shared mock upstream, proxy guard, sign helpers
+tests/adversarial_harness/*.rs       threat-scoped test modules (transport, replay, …)
+site/index.html        static project page (served by Vercel, see below)
+docs/                  envelope spec, threat model, security findings
+docs/archive/          superseded planning and implementation logs
 ```
 
 ## Commands

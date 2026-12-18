@@ -50,6 +50,9 @@ pub enum Mode {
     /// Serve the first request on a connection, then abort the socket on the
     /// second request without writing a response. Exercises ambiguous send.
     CloseOnSecond,
+    /// Delay the entire response (including headers) by `delay_ms` milliseconds.
+    /// Keeps the request-concurrency permit held until the response is sent.
+    SlowJson { delay_ms: u64 },
 }
 
 pub fn full_body(bytes: Bytes) -> TestBody {
@@ -171,8 +174,14 @@ pub async fn start_upstream_mode(dir: &Path, pq: bool, mode: Mode) -> MockUpstre
                             ));
                         }
 
+                        if let Mode::SlowJson { delay_ms } = mode {
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
                         let (content_type, response_body): (&str, TestBody) = match mode {
-                            Mode::Json | Mode::SetCookies | Mode::CloseOnSecond => {
+                            Mode::Json
+                            | Mode::SetCookies
+                            | Mode::CloseOnSecond
+                            | Mode::SlowJson { .. } => {
                                 ("application/json", full_body(Bytes::from_static(JSON_OK)))
                             }
                             Mode::Sse { chunks, gap_ms } => (

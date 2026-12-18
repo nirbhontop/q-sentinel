@@ -161,7 +161,7 @@ cache that refuses rather than evicts.
 - An external anchor, if used, is stored where the audit-log attacker cannot
   modify it.
 
-## 7. Out of scope
+## 7. Non-Goals (Out of scope)
 
 - Confidentiality of client-to-proxy traffic; q-sentinel does not terminate TLS.
 - Client authentication and per-client authorization.
