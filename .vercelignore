@@ -1,0 +1,8 @@
+target/
+src/
+.git/
+*.toml
+*.lock
+*.md
+tests/
+docs/
