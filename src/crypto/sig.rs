@@ -147,6 +147,81 @@ mod tests {
         }
     }
 
+    // T: A1 — sign/verify roundtrip confirms the keypair is internally consistent.
+    #[test]
+    fn sign_and_verify_roundtrip() {
+        let keypair = keypair();
+        let nonce = hex::encode(generate_nonce());
+        let context = ctx(br#"{"jsonrpc":"2.0"}"#, &nonce);
+        let signature = keypair.sign(&context).unwrap();
+        assert_eq!(signature.len(), ML_DSA_65_SIGNATURE_LEN);
+        keypair.verify(&context, &signature).unwrap();
+    }
+
+    // T: A1 — every field in the canonical message is authenticated; mutating
+    // any single field invalidates the signature.
+    #[test]
+    fn every_bound_field_is_authenticated() {
+        let keypair = keypair();
+        let nonce = hex::encode(generate_nonce());
+        let body = br#"{"jsonrpc":"2.0","method":"tools/call"}"#;
+        let signature = keypair.sign(&ctx(body, &nonce)).unwrap();
+
+        let mutations: [EnvelopeContext<'_>; 6] = [
+            EnvelopeContext {
+                method: "PUT",
+                ..ctx(body, &nonce)
+            },
+            EnvelopeContext {
+                path: "/other",
+                ..ctx(body, &nonce)
+            },
+            EnvelopeContext {
+                query: "x=1",
+                ..ctx(body, &nonce)
+            },
+            EnvelopeContext {
+                content_type: "text/plain",
+                ..ctx(body, &nonce)
+            },
+            EnvelopeContext {
+                timestamp: 1_700_000_001,
+                ..ctx(body, &nonce)
+            },
+            EnvelopeContext {
+                nonce: "00",
+                ..ctx(body, &nonce)
+            },
+        ];
+        for mutation in mutations {
+            assert!(
+                keypair.verify(&mutation, &signature).is_err(),
+                "mutation was accepted: {mutation:?}"
+            );
+        }
+        let tampered_body = br#"{"jsonrpc":"2.0","method":"tools/call","params":{}}"#;
+        assert!(keypair
+            .verify(&ctx(tampered_body, &nonce), &signature)
+            .is_err());
+    }
+
+    // T: A1 — an uppercase nonce in the signed request is canonicalized to
+    // lowercase before signing, so a verifier that normalizes matches.
+    #[test]
+    fn uppercase_nonce_canonicalizes_in_the_signed_message() {
+        use crate::crypto::envelope_message;
+        let upper = "AABBCCDDEEFF00112233445566778899";
+        let lower = upper.to_ascii_lowercase();
+        assert_eq!(
+            envelope_message(&ctx(b"x", upper)).unwrap(),
+            envelope_message(&ctx(b"x", &lower)).unwrap()
+        );
+
+        let keypair = keypair();
+        let signature = keypair.sign(&ctx(b"x", upper)).unwrap();
+        keypair.verify(&ctx(b"x", &lower), &signature).unwrap();
+    }
+
     #[test]
     fn wrong_key_and_bad_lengths_are_rejected() {
         let signer = keypair();
