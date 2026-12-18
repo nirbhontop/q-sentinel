@@ -121,7 +121,78 @@ mod tests {
         }
     }
 
-    // T: A1 — oversized fields are rejected before any allocation so an
+    // T: A1 — length-prefixed fields make every boundary unambiguous; a query
+    // string cannot be smuggled into the path field.
+    #[test]
+    fn field_boundaries_are_unambiguous() {
+        let nonce = nonce();
+        let left = envelope_message(&EnvelopeContext {
+            method: "POST",
+            path: "/mcp",
+            query: "a=b",
+            content_type: "application/json",
+            timestamp: 1,
+            nonce: &nonce,
+            body: b"x",
+        })
+        .unwrap();
+        // path that embeds the query is rejected
+        let right = envelope_message(&EnvelopeContext {
+            method: "POST",
+            path: "/mcp?a=b",
+            query: "",
+            content_type: "application/json",
+            timestamp: 1,
+            nonce: &nonce,
+            body: b"x",
+        });
+        assert!(right.is_err(), "path smuggled a query through a separator");
+        // moving content between adjacent fields still produces a different message
+        let moved = envelope_message(&EnvelopeContext {
+            method: "POST",
+            path: "/mcp",
+            query: "",
+            content_type: "application/json; a=b",
+            timestamp: 1,
+            nonce: &nonce,
+            body: b"x",
+        })
+        .unwrap();
+        assert_ne!(left, moved);
+    }
+
+    // T: A1 — malformed field values are rejected.
+    #[test]
+    fn malformed_fields_are_rejected() {
+        let nonce = nonce();
+        let base = base_ctx(&nonce);
+        for bad in [
+            EnvelopeContext {
+                method: "P OST",
+                ..base
+            },
+            EnvelopeContext {
+                path: "mcp",
+                ..base
+            },
+            EnvelopeContext {
+                query: "?x=1",
+                ..base
+            },
+            EnvelopeContext {
+                content_type: "",
+                ..base
+            },
+            EnvelopeContext {
+                nonce: "zz",
+                ..base
+            },
+        ] {
+            assert!(envelope_message(&bad).is_err(), "accepted: {bad:?}");
+        }
+    }
+
+    // T: A1/A6 — oversized fields are rejected before any allocation so an
     // attacker cannot force a multi-MB Vec just by crafting a header value.
     #[test]
     fn oversized_fields_rejected_before_allocation() {
