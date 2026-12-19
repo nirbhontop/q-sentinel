@@ -5,3 +5,6 @@ audit.jsonl
 
 .vercel
 .env*
+
+# Raw verification logs (scripts/verify.sh). Never committed.
+/.verification/

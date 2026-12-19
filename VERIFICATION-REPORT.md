@@ -1,0 +1,105 @@
+# Verification report
+
+This file sets the rules for verifying q-sentinel. It records **no results**:
+a result committed here would be out of date by the next commit. The evidence
+is the raw log that [`scripts/verify.sh`](scripts/verify.sh) writes, and that
+log is never committed.
+
+## 1. The log is git-ignored
+
+The log lives at `.verification/last-run.log`. [`.gitignore`](.gitignore) has
+the rule `/.verification/`, which ignores the whole directory, whatever the
+file names. The generic `*.log` rule also matches it. Confirm with:
+
+```sh
+git check-ignore -v .verification/last-run.log
+# expected: .gitignore:<line>:/.verification/   .verification/last-run.log
+```
+
+`scripts/verify.sh` runs `git check-ignore` itself before writing anything. If
+the target path would be tracked by git, it refuses to write and exits 1.
+
+## 2. Generating the log (mandatory)
+
+An agent or workflow that claims anything about the state of this repository
+must first run:
+
+```sh
+bash scripts/verify.sh            # writes .verification/last-run.log
+```
+
+The script writes, in order:
+
+1. **Header**:
+   - UTC timestamp
+   - `git rev-parse HEAD` and `HEAD^{tree}`
+   - a dirty flag, with `git status --porcelain` when the tree is dirty
+   - `uname -srm`
+   - the SHA-256 of `Cargo.lock`
+2. **Raw, unedited output** (stdout and stderr) of each step:
+   - `rustc -Vv && cargo -V`
+   - `cargo fmt --check`
+   - `cargo clippy --all-targets -- -D warnings`
+   - `cargo test --all-targets`
+3. **The exit code of each step** (`=== EXIT: <step> = <code> ===`).
+   `SKIPPED` means the tool was not found.
+4. **A summary** that ends in `RESULT: PASS` or `RESULT: FAIL`.
+
+Every step runs even if an earlier one fails, so the log shows all four. The
+script exits 0 only if every step ran and exited 0.
+
+Do not edit, trim or reformat the log. When quoting it, quote lines exactly
+and give the `git_commit` from its header.
+
+## 3. Failure rule
+
+- If any step fails or is `SKIPPED`, or the log is missing, the repository is
+  **not verified**. Say so, and quote the failing `=== EXIT ===` line and the
+  error lines above it.
+- Do not claim a passing score, "all tests pass", or "ready for review" unless
+  the latest log says `RESULT: PASS` and its `git_commit` is the commit under
+  discussion.
+- If `git_dirty: yes`, the result describes the working tree, not the commit.
+  State that.
+- Do not fix this file to report a result. Re-run the script.
+
+## 4. Security claims and their proof
+
+Each verified claim names the enforcing code and the test that fails if it
+regresses. The full ledger is [`docs/SECURITY-FINDINGS.md`](docs/SECURITY-FINDINGS.md);
+the guarantee table is in [`README.md`](README.md). A claim counts as verified
+only while the log shows the named test passing.
+
+| Claim | Enforcing code | Test |
+|---|---|---|
+| Policy is immutable; unknown keys are rejected | [`src/policy/mod.rs`](src/policy/mod.rs) | `policy::tests::rejects_unknown_fields` ([`src/policy/tests.rs`](src/policy/tests.rs)) |
+| Override headers are rejected | [`src/policy/eval.rs`](src/policy/eval.rs) `find_policy_override` | `test_blocks_prompt_injected_header_override` ([`forged_identity.rs`](tests/adversarial_harness/forged_identity.rs)) |
+| Framing, truncated, 0-byte and oversized requests are rejected and never forwarded | [`src/proxy/framing.rs`](src/proxy/framing.rs), [`src/proxy/handler.rs`](src/proxy/handler.rs) | [`framing_bounds.rs`](tests/adversarial_harness/framing_bounds.rs) |
+| Envelope v2 binds method, path, query, content type, timestamp, nonce, body; only ML-DSA-65 sizes accepted | [`src/proxy/enforce.rs`](src/proxy/enforce.rs) `verify_envelope`, [`src/crypto/envelope.rs`](src/crypto/envelope.rs) | [`forged_identity.rs`](tests/adversarial_harness/forged_identity.rs) |
+| Revocation beats the allowlist; JSON-RPC method gating | [`src/policy/eval.rs`](src/policy/eval.rs), [`src/proxy/enforce.rs`](src/proxy/enforce.rs) | [`policy_bypass.rs`](tests/adversarial_harness/policy_bypass.rs) |
+| Replay: retention through the last fresh second, fsync before accept, torn WAL handling | [`src/crypto/replay/`](src/crypto/replay/) | [`replay.rs`](tests/adversarial_harness/replay.rs), `nonce_outlives_its_last_fresh_second` ([`src/crypto/replay/tests.rs`](src/crypto/replay/tests.rs)) |
+| `X25519MLKEM768` required; classical only by explicit opt-in | [`src/proxy/upstream/tls.rs`](src/proxy/upstream/tls.rs) | [`downgrade.rs`](tests/adversarial_harness/downgrade.rs) |
+| No retry after a failed send; stream limits including slow client | [`src/proxy/handler.rs`](src/proxy/handler.rs), [`src/proxy/upstream/stream.rs`](src/proxy/upstream/stream.rs) | [`transport.rs`](tests/adversarial_harness/transport.rs) |
+| Rejections are audited; audit write failure answers 503; corrupt or oversized logs refuse startup | [`src/audit.rs`](src/audit.rs), [`src/bounded_io.rs`](src/bounded_io.rs) | [`audit_fail_closed.rs`](tests/adversarial_harness/audit_fail_closed.rs) |
+| A clock before 1970 is an error | [`src/crypto/mod.rs`](src/crypto/mod.rs) `unix_secs` | `clock_before_epoch_is_an_error_not_zero` |
+
+### UNVERIFIED
+
+No test in this repository proves these. Do not present them as guarantees.
+
+- **UNVERIFIED:** correctness and side-channel safety of `ml-dsa`, `aws-lc-rs`
+  and `rustls`. Nobody has reviewed them independently for this project.
+- **UNVERIFIED:** constant-time behavior of fingerprint and audit-hash
+  comparison. The code uses `subtle::ConstantTimeEq`, but no timing test exists.
+- **UNVERIFIED:** a crash between the WAL fsync and forwarding. The ordering is
+  guaranteed only by call order; there is no crash-injection test.
+- **UNVERIFIED:** that no upstream *TCP connection* opens before checks pass.
+  The tests observe HTTP requests only.
+- **UNVERIFIED on Windows and macOS:** a runtime audit-sink failure answering
+  503. `test_unwritable_audit_sink_fails_closed` needs `/dev/full` and runs on
+  Linux only, and a log from Windows will not include it.
+- **UNVERIFIED:** `/healthz` and `/metrics` returning 404 to non-loopback peers.
+  No test drives a remote peer.
+- **UNVERIFIED:** `keygen` file permissions (`0600`). No permission test.
+- **UNVERIFIED:** robustness against fuzzed input. No fuzzing is done.
+- **Not enforced:** detection of a clock that jumps backwards after 1970.
