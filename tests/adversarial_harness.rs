@@ -17,6 +17,8 @@ mod downgrade;
 mod forged_identity;
 #[path = "adversarial_harness/framing_bounds.rs"]
 mod framing_bounds;
+#[path = "adversarial_harness/latency.rs"]
+mod latency;
 #[path = "adversarial_harness/policy_bypass.rs"]
 mod policy_bypass;
 #[path = "adversarial_harness/replay.rs"]
