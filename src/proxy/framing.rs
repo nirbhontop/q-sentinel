@@ -21,6 +21,15 @@ pub(super) fn validate_request_framing(headers: &HeaderMap) -> Result<(), &'stat
     if transfer_encodings > 1 {
         return Err("multiple_transfer_encoding");
     }
+    // `connection_nominated` can only strip names it can read. A Connection
+    // value that is not visible ASCII is rejected instead of skipped.
+    if headers
+        .get_all(axum::http::header::CONNECTION)
+        .iter()
+        .any(|value| value.to_str().is_err())
+    {
+        return Err("malformed_connection");
+    }
     if transfer_encodings == 1 {
         let value = headers
             .get(TRANSFER_ENCODING)
@@ -130,6 +139,13 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
         assert!(validate_request_framing(&headers).is_ok());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CONNECTION, HeaderValue::from_bytes(b"x-hop\xff").unwrap());
+        assert_eq!(
+            validate_request_framing(&headers),
+            Err("malformed_connection")
+        );
     }
 
     #[test]

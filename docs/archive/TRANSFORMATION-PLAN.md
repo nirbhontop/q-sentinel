@@ -1,5 +1,9 @@
 # Q-Sentinel Transformation Plan
 
+> **Archived, non-normative.** This file is a historical record. It may name
+> files, versions or behavior that no longer exist. The normative documents are
+> `docs/ENVELOPE-V2.md`, `docs/THREAT-MODEL.md` and the code.
+
 Version: 0.4.0 target. Written after auditing the complete 0.3.1 codebase.
 
 ## 1. Current Architecture

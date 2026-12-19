@@ -11,7 +11,7 @@ instead of silently accepting every key; the new `allowed_methods` field gates
 which JSON-RPC method values are forwarded; and `q-sentinel policy validate`
 and `policy explain` give operators a way to audit the loaded policy from the
 command line. For the full change log see
-[`docs/IMPLEMENTATION-LOG.md`](docs/IMPLEMENTATION-LOG.md).
+[`docs/archive/IMPLEMENTATION-LOG.md`](docs/archive/IMPLEMENTATION-LOG.md) (archived, non-normative).
 
 Version 0.3.0 introduced **envelope v2**: the signature now binds the HTTP
 method, path, query string, and content type in addition to the timestamp,
@@ -86,21 +86,28 @@ what is fixed, partially mitigated, or left to external review, are in
 
 ```
 src/
-  policy.rs   strict TOML load, validation, allowlist/revocation, deployment mode, method auth
-  crypto.rs   ML-DSA-65 keygen/sign/verify, envelope v2, bounded replay guard + locked WAL
+  policy/     strict TOML load (mod.rs), validation (validate.rs),
+              allowlist/revocation/method/path evaluation and override
+              detection (eval.rs), error types (error.rs)
+  crypto/     ML-DSA-65 keygen/sign/verify (sig.rs), envelope v2 (envelope.rs),
+              fingerprints (keys.rs), bounded replay guard + locked WAL
+              (replay.rs); kem.rs is an empty placeholder
   audit.rs    locked hash-chained JSONL writer, anchored chain verifier
-  proxy.rs    axum server, bounded upstream pool, TLS group enforcement,
-              streaming relay limits, metrics, forwarding
+  proxy/      axum server and handler (mod.rs), envelope + method checks
+              (enforce.rs), framing and hop-by-hop rules (framing.rs),
+              metrics/state (state.rs), upstream pool, TLS group enforcement
+              and streaming limits (upstream.rs)
   main.rs     keygen / proxy / sign / audit-check / policy CLI
 tests/
-  adversarial_harness.rs   live TLS mock upstream + proxy socket tests
+  adversarial_harness.rs   entry point; threat-scoped modules live in
+                           tests/adversarial_harness/
 docs/
   ENVELOPE-V2.md           byte-level signed message specification
   IDENTITY-MODEL.md        key identity model, lifecycle, limitations
   AUTHORIZATION.md         authorization layers, method gating, denial semantics
-  IMPLEMENTATION-LOG.md    change log with test results and open issues
   SECURITY-FINDINGS.md     0.3.x review findings and remaining risk
   THREAT-MODEL.md          assets, attackers, trust boundaries
+  archive/                 superseded plans and logs; non-normative
 ```
 
 Envelope v2:
@@ -479,7 +486,7 @@ instead of two.
   lifecycle, limitations, planned improvements.
 - [`docs/AUTHORIZATION.md`](docs/AUTHORIZATION.md) — authorization layers,
   method gating, denial semantics, what is not enforced.
-- [`docs/IMPLEMENTATION-LOG.md`](docs/IMPLEMENTATION-LOG.md) — change log
+- [`docs/archive/IMPLEMENTATION-LOG.md`](docs/archive/IMPLEMENTATION-LOG.md) (archived, non-normative) — change log
   with test results, invariant verification, and open issues.
 - [`docs/SECURITY-FINDINGS.md`](docs/SECURITY-FINDINGS.md) — 0.3.x findings,
   fixed/partial/external classification, remaining risk.

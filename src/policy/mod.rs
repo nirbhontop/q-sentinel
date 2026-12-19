@@ -22,15 +22,18 @@
 //! forwarding, even when signature verification passes. The default covers the
 //! standard MCP methods; operators can restrict this further.
 
+mod error;
+mod eval;
+mod validate;
+
+pub use error::PolicyError;
+pub use eval::{find_policy_override, is_override_header};
+
 use std::collections::HashSet;
-use std::io;
 use std::path::{Path, PathBuf};
 
-use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
-use subtle::ConstantTimeEq;
-use thiserror::Error;
 
 /// Only schema version 1 is understood. Unknown versions fail closed.
 pub const POLICY_SCHEMA_VERSION: u32 = 1;
@@ -152,22 +155,6 @@ fn default_allowed_methods() -> Vec<String> {
         .collect()
 }
 
-#[derive(Debug, Error)]
-pub enum PolicyError {
-    #[error("failed to read policy file {path}: {source}")]
-    Read {
-        path: PathBuf,
-        #[source]
-        source: io::Error,
-    },
-    #[error("policy file is not valid UTF-8: {0}")]
-    Encoding(#[from] std::string::FromUtf8Error),
-    #[error("failed to parse policy TOML: {0}")]
-    Parse(#[from] toml::de::Error),
-    #[error("policy is invalid: {0}")]
-    Invalid(String),
-}
-
 /// The validated policy document. Fields are private on purpose: a loaded
 /// policy is read-only for the lifetime of the process.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,185 +258,6 @@ impl Policy {
         policy.raw_sha3 = hex::encode(Sha3_256::digest(text.as_bytes()));
         policy.validate()?;
         Ok(policy)
-    }
-
-    fn validate(&mut self) -> Result<(), PolicyError> {
-        if self.schema_version != POLICY_SCHEMA_VERSION {
-            return Err(PolicyError::Invalid(format!(
-                "unsupported schema_version {} (expected {POLICY_SCHEMA_VERSION})",
-                self.schema_version
-            )));
-        }
-
-        // In secure mode, an empty allowlist is a startup error: it would
-        // silently accept any self-generated key, which is the wrong default
-        // for any non-development deployment.
-        if self.deployment_mode == DeploymentMode::Secure && self.allowed_key_sha3.is_empty() {
-            return Err(PolicyError::Invalid(
-                "deployment_mode = \"secure\" requires a non-empty allowed_key_sha3 list; \
-                 add trusted key fingerprints or switch to deployment_mode = \"development\" \
-                 for local testing"
-                    .into(),
-            ));
-        }
-        if self.replay_window_secs == 0 {
-            return Err(PolicyError::Invalid(
-                "replay_window_secs must be greater than zero".into(),
-            ));
-        }
-        if self.replay_window_secs > MAX_REPLAY_WINDOW_SECS {
-            return Err(PolicyError::Invalid(format!(
-                "replay_window_secs {} exceeds the maximum of {MAX_REPLAY_WINDOW_SECS}",
-                self.replay_window_secs
-            )));
-        }
-
-        let mut normalized = Vec::with_capacity(self.revoked_key_sha3.len());
-        for entry in &self.revoked_key_sha3 {
-            let value = normalize_fingerprint(entry, "revoked_key_sha3")?;
-            if !normalized.contains(&value) {
-                normalized.push(value);
-            }
-        }
-        self.revoked_key_sha3 = normalized;
-
-        let mut allowed = Vec::with_capacity(self.allowed_key_sha3.len());
-        for entry in &self.allowed_key_sha3 {
-            let value = normalize_fingerprint(entry, "allowed_key_sha3")?;
-            if !allowed.contains(&value) {
-                allowed.push(value);
-            }
-        }
-        self.allowed_key_sha3 = allowed;
-
-        if self.max_replay_entries == 0 {
-            return Err(PolicyError::Invalid(
-                "max_replay_entries must be greater than zero".into(),
-            ));
-        }
-        if self.max_replay_entries > 10_000_000 {
-            return Err(PolicyError::Invalid(
-                "max_replay_entries exceeds the maximum of 10000000".into(),
-            ));
-        }
-        if self.max_body_bytes == 0 || self.max_body_bytes > 64 * 1024 * 1024 {
-            return Err(PolicyError::Invalid(
-                "max_body_bytes must be between 1 and 67108864".into(),
-            ));
-        }
-        if self.max_stream_bytes == 0 || self.max_stream_bytes > 1024 * 1024 * 1024 {
-            return Err(PolicyError::Invalid(
-                "max_stream_bytes must be between 1 and 1073741824".into(),
-            ));
-        }
-        if self.stream_chunk_timeout_secs == 0 || self.stream_chunk_timeout_secs > 300 {
-            return Err(PolicyError::Invalid(
-                "stream_chunk_timeout_secs must be between 1 and 300".into(),
-            ));
-        }
-        if self.max_stream_duration_secs == 0 || self.max_stream_duration_secs > 3600 {
-            return Err(PolicyError::Invalid(
-                "max_stream_duration_secs must be between 1 and 3600".into(),
-            ));
-        }
-        if self.max_idle_per_host > 64 {
-            return Err(PolicyError::Invalid(
-                "max_idle_per_host must not exceed 64".into(),
-            ));
-        }
-        if self.idle_timeout_secs == 0 || self.idle_timeout_secs > 3600 {
-            return Err(PolicyError::Invalid(
-                "idle_timeout_secs must be between 1 and 3600".into(),
-            ));
-        }
-        if self.max_concurrent_requests == 0 || self.max_concurrent_requests > 10_000 {
-            return Err(PolicyError::Invalid(
-                "max_concurrent_requests must be between 1 and 10000".into(),
-            ));
-        }
-        if self.max_concurrent_streams == 0
-            || self.max_concurrent_streams > self.max_concurrent_requests
-        {
-            return Err(PolicyError::Invalid(
-                "max_concurrent_streams must be between 1 and max_concurrent_requests".into(),
-            ));
-        }
-        if self.request_timeout_secs == 0 || self.request_timeout_secs > 3600 {
-            return Err(PolicyError::Invalid(
-                "request_timeout_secs must be between 1 and 3600".into(),
-            ));
-        }
-        if self.connect_timeout_secs == 0 || self.connect_timeout_secs > 300 {
-            return Err(PolicyError::Invalid(
-                "connect_timeout_secs must be between 1 and 300".into(),
-            ));
-        }
-        if self.connect_timeout_secs > self.request_timeout_secs {
-            return Err(PolicyError::Invalid(
-                "connect_timeout_secs must not exceed request_timeout_secs".into(),
-            ));
-        }
-        if let Some(path) = &self.replay_state_path {
-            if path.as_os_str().is_empty() {
-                return Err(PolicyError::Invalid(
-                    "replay_state_path must not be an empty path".into(),
-                ));
-            }
-        }
-
-        if let Some(ca) = &self.upstream_ca_pem {
-            if ca.as_os_str().is_empty() {
-                return Err(PolicyError::Invalid(
-                    "upstream_ca_pem must not be an empty path".into(),
-                ));
-            }
-        }
-
-        // Normalize the path allowlist. An empty list means the single
-        // well-known MCP endpoint, never "anything".
-        if self.allowed_paths.is_empty() {
-            self.allowed_paths.push("/mcp".to_string());
-        }
-        let mut paths = Vec::with_capacity(self.allowed_paths.len());
-        for entry in &self.allowed_paths {
-            if !is_valid_path(entry) {
-                return Err(PolicyError::Invalid(format!(
-                    "allowed_paths entry `{entry}` must start with `/`, contain no query, fragment, or control characters"
-                )));
-            }
-            if !paths.contains(entry) {
-                paths.push(entry.clone());
-            }
-        }
-        self.allowed_paths = paths;
-
-        // Validate and normalize the allowed_methods list.
-        let mut methods = Vec::with_capacity(self.allowed_methods.len());
-        for entry in &self.allowed_methods {
-            let method = entry.trim().to_string();
-            if method.is_empty() {
-                return Err(PolicyError::Invalid(
-                    "allowed_methods entry must not be empty".into(),
-                ));
-            }
-            if method.len() > 128 {
-                return Err(PolicyError::Invalid(format!(
-                    "allowed_methods entry `{method}` exceeds 128 characters"
-                )));
-            }
-            if method.bytes().any(|b| b.is_ascii_control()) {
-                return Err(PolicyError::Invalid(format!(
-                    "allowed_methods entry `{method}` contains control characters"
-                )));
-            }
-            if !methods.contains(&method) {
-                methods.push(method);
-            }
-        }
-        self.allowed_methods = methods;
-        self.allowed_methods_set = self.allowed_methods.iter().cloned().collect();
-
-        Ok(())
     }
 
     pub fn schema_version(&self) -> u32 {
@@ -561,99 +369,13 @@ impl Policy {
     pub fn sha3_hex(&self) -> &str {
         &self.raw_sha3
     }
-
-    /// True when `path` is exactly one of the configured forwardable paths.
-    pub fn is_path_allowed(&self, path: &str) -> bool {
-        self.allowed_paths.iter().any(|allowed| allowed == path)
-    }
-
-    /// Constant-time membership check of a hex-encoded public-key fingerprint.
-    /// The fingerprint itself is public data; constant-time comparison keeps
-    /// the check uniform and cheap.
-    pub fn is_revoked(&self, fingerprint_sha3: &str) -> bool {
-        let Some(candidate) = candidate_fingerprint(fingerprint_sha3) else {
-            return false;
-        };
-        self.contains_fingerprint(&self.revoked_key_sha3, &candidate)
-    }
-
-    /// Revocation takes precedence.
-    ///
-    /// In `development` mode, an empty allowlist accepts any non-revoked key.
-    /// In `secure` mode, an empty allowlist is a startup error (see `validate`),
-    /// so reaching here with an empty list in secure mode is unreachable; we
-    /// conservatively deny to be safe.
-    pub fn is_key_allowed(&self, fingerprint_sha3: &str) -> bool {
-        if self.is_revoked(fingerprint_sha3) {
-            return false;
-        }
-        if self.allowed_key_sha3.is_empty() {
-            // secure mode: deny (should have been caught by validate; defend anyway)
-            return self.deployment_mode == DeploymentMode::Development;
-        }
-        let Some(candidate) = candidate_fingerprint(fingerprint_sha3) else {
-            return false;
-        };
-        self.contains_fingerprint(&self.allowed_key_sha3, &candidate)
-    }
-
-    fn contains_fingerprint(&self, list: &[String], candidate: &[u8]) -> bool {
-        let mut found = 0u8;
-        for entry in list {
-            found |= u8::from(entry.as_bytes().ct_eq(candidate).unwrap_u8() == 1);
-        }
-        found == 1
-    }
-}
-
-fn is_valid_path(path: &str) -> bool {
-    path.starts_with('/')
-        && !path.contains(['?', '#'])
-        && !path.bytes().any(|byte| byte.is_ascii_control())
-}
-
-fn normalize_fingerprint(entry: &str, field: &str) -> Result<String, PolicyError> {
-    let value = entry.trim().to_ascii_lowercase();
-    let valid = value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit());
-    if !valid {
-        return Err(PolicyError::Invalid(format!(
-            "{field} entry `{entry}` is not a 64-character hex SHA3-256 digest"
-        )));
-    }
-    Ok(value)
-}
-
-fn candidate_fingerprint(fingerprint_sha3: &str) -> Option<Vec<u8>> {
-    let candidate = fingerprint_sha3.trim().to_ascii_lowercase();
-    if candidate.len() != 64 {
-        return None;
-    }
-    Some(candidate.into_bytes())
-}
-
-/// True when a header name is a policy-override attempt.
-pub fn is_override_header(name: &str) -> bool {
-    OVERRIDE_HEADERS.contains(&name) || name.starts_with(OVERRIDE_PREFIX)
-}
-
-/// Return the name of the first policy-override header found, if any.
-///
-/// `HeaderMap` normalizes names to lowercase, so a straight string scan is
-/// sufficient and case-insensitive.
-pub fn find_policy_override(headers: &HeaderMap) -> Option<String> {
-    for name in headers.keys() {
-        let name = name.as_str();
-        if is_override_header(name) {
-            return Some(name.to_string());
-        }
-    }
-    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use http::header::HeaderValue;
+    use http::HeaderMap;
     use http::HeaderName;
 
     const VALID: &str = r#"
@@ -663,6 +385,18 @@ require_ml_dsa = true
 replay_window_secs = 300
 revoked_key_sha3 = []
 "#;
+
+    // Development mode with an empty allowlist must still refuse a fingerprint
+    // it cannot check against revocation.
+    #[test]
+    fn malformed_fingerprint_is_never_allowed() {
+        let policy = Policy::parse(VALID).unwrap();
+        assert!(!policy.is_secure_mode());
+        assert!(policy.is_key_allowed(&"ab".repeat(32)));
+        assert!(!policy.is_key_allowed(""));
+        assert!(!policy.is_key_allowed(&"ab".repeat(31)));
+        assert!(!policy.is_key_allowed(&"zz".repeat(32)));
+    }
 
     #[test]
     fn parses_valid_policy_and_pins_digest() {
@@ -856,7 +590,7 @@ revoked_key_sha3 = []
 
     #[test]
     fn shipped_example_policy_parses() {
-        let policy = Policy::parse(include_str!("../policy.example.toml")).unwrap();
+        let policy = Policy::parse(include_str!("../../policy.example.toml")).unwrap();
         assert!(!policy.allow_classical_fallback());
         assert!(policy.require_ml_dsa());
         assert!(policy.allowed_key_sha3().is_empty());
