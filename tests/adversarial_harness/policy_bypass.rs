@@ -273,3 +273,34 @@ async fn test_secure_mode_empty_allowlist_refuses_startup() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+/// A validly signed request whose JSON-RPC method is 1.5 MB long is denied,
+/// and the client-controlled method is capped (not written whole) in both the
+/// response and the fsynced audit log. The chain still verifies.
+#[tokio::test]
+async fn test_oversized_denied_method_is_capped_in_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":1,"method":"{}"}}"#,
+        "a".repeat(1_500_000)
+    );
+    let headers = sign_headers(&keypair, body.as_bytes());
+    let (status, response) = post(proxy.addr, &headers, body.as_bytes()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(response.contains("jsonrpc_method_denied"));
+    assert!(
+        response.len() < 4096,
+        "response echoed {} bytes",
+        response.len()
+    );
+
+    wait_for_audit_detail(&proxy.audit_path, "truncated").await;
+    let size = std::fs::metadata(&proxy.audit_path).unwrap().len();
+    assert!(size < 4096, "audit log grew to {size} bytes");
+    verify_chain(&proxy.audit_path).unwrap();
+    assert!(upstream.received().is_empty());
+}

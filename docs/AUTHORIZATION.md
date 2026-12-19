@@ -1,6 +1,6 @@
 # Q-Sentinel Authorization Model
 
-Version: 0.4.0-dev.
+Version: 0.4.3.
 
 ## 1. What is authorized
 

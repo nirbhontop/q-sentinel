@@ -1,6 +1,6 @@
 # Q-Sentinel Identity Model
 
-Version: 0.4.0-dev. This document describes the current key identity model,
+Version: 0.4.3. This document describes the current key identity model,
 its limitations, and the planned evolution.
 
 ## 1. Current model (0.3.x — 0.4.x)

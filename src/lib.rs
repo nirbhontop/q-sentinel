@@ -9,6 +9,7 @@
 //! * [`proxy`] runs the HTTP server that enforces policy on every request.
 
 pub mod audit;
+mod bounded_io;
 pub mod crypto;
 pub mod policy;
 pub mod proxy;

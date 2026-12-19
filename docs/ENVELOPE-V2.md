@@ -88,7 +88,9 @@ audit event and no upstream connection.
 8. Version header is exactly `2` → `envelope_version_unsupported` or
    `envelope_headers_missing`.
 9. Timestamp, nonce, content type, key and signature headers are each present
-   once, within limits, and canonical → `envelope_headers_malformed`.
+   once, within limits, and canonical → `envelope_headers_malformed`. Key and
+   signature hex lengths are checked before decoding (3904 and 6618 hex
+   characters).
 10. Key fingerprint not revoked → `revoked_key`; allowed by policy →
     `key_not_allowed`.
 11. Timestamp within `replay_window_secs` of local time, inclusive at both

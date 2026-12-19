@@ -300,11 +300,22 @@ pub fn quoted_list(items: &[String]) -> String {
 
 pub fn policy_toml(ca_pem: &Path, revoked: &[String], extra: &str) -> String {
     let revoked = quoted_list(revoked);
+    // `extra` may set its own replay window; TOML rejects duplicate keys.
+    let window = if extra.contains("replay_window_secs") {
+        ""
+    } else {
+        "replay_window_secs = 300\n"
+    };
+    let fallback = if extra.contains("allow_classical_fallback") {
+        ""
+    } else {
+        "allow_classical_fallback = false\n"
+    };
     format!(
         "schema_version = 1\n\
-         allow_classical_fallback = false\n\
+         {fallback}\
          require_ml_dsa = true\n\
-         replay_window_secs = 300\n\
+         {window}\
          revoked_key_sha3 = [{revoked}]\n\
          upstream_ca_pem = \"{}\"\n\
          {extra}",

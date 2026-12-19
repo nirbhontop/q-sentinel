@@ -1,6 +1,6 @@
 [package]
 name = "q-sentinel"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 rust-version = "1.85"
 description = "Local enforcing proxy and ML-DSA-65 envelope verifier for MCP JSON-RPC traffic"

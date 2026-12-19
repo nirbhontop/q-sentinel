@@ -22,6 +22,8 @@
 //! forwarding, even when signature verification passes. The default covers the
 //! standard MCP methods; operators can restrict this further.
 
+mod accessors;
+mod defaults;
 mod error;
 mod eval;
 mod validate;
@@ -92,69 +94,6 @@ pub const MAX_REPLAY_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 /// are rejected before axum buffers an unbounded map.
 pub const MAX_HEADER_BYTES: usize = 64 * 1024;
 
-fn default_max_replay_entries() -> usize {
-    100_000
-}
-
-fn default_max_body_bytes() -> usize {
-    2 * 1024 * 1024
-}
-
-fn default_max_stream_bytes() -> usize {
-    8 * 1024 * 1024
-}
-
-fn default_stream_chunk_timeout_secs() -> u64 {
-    15
-}
-
-fn default_max_stream_duration_secs() -> u64 {
-    300
-}
-
-fn default_max_idle_per_host() -> usize {
-    8
-}
-
-fn default_idle_timeout_secs() -> u64 {
-    60
-}
-
-fn default_max_concurrent_requests() -> usize {
-    64
-}
-
-fn default_max_concurrent_streams() -> usize {
-    32
-}
-
-fn default_request_timeout_secs() -> u64 {
-    30
-}
-
-fn default_connect_timeout_secs() -> u64 {
-    10
-}
-
-fn default_false() -> bool {
-    false
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_deployment_mode() -> DeploymentMode {
-    DeploymentMode::Development
-}
-
-fn default_allowed_methods() -> Vec<String> {
-    DEFAULT_ALLOWED_METHODS
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
-}
-
 /// The validated policy document. Fields are private on purpose: a loaded
 /// policy is read-only for the lifetime of the process.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,7 +105,7 @@ pub struct Policy {
     replay_window_secs: u64,
     /// Controls trust posture. `"development"` (default): empty allowlist
     /// accepts any key. `"secure"`: empty allowlist is a startup error.
-    #[serde(default = "default_deployment_mode")]
+    #[serde(default = "defaults::default_deployment_mode")]
     deployment_mode: DeploymentMode,
     #[serde(default)]
     revoked_key_sha3: Vec<String>,
@@ -175,45 +114,45 @@ pub struct Policy {
     allowed_key_sha3: Vec<String>,
     /// JSON-RPC method names the proxy will forward after signature verification.
     /// Default: all standard MCP methods. An empty list rejects everything.
-    #[serde(default = "default_allowed_methods")]
+    #[serde(default = "defaults::default_allowed_methods")]
     allowed_methods: Vec<String>,
     /// Hard ceiling on in-memory nonce records.
-    #[serde(default = "default_max_replay_entries")]
+    #[serde(default = "defaults::default_max_replay_entries")]
     max_replay_entries: usize,
     /// Optional JSONL WAL that survives restarts.
     #[serde(default)]
     replay_state_path: Option<PathBuf>,
     /// Maximum buffered request or non-streaming response body.
-    #[serde(default = "default_max_body_bytes")]
+    #[serde(default = "defaults::default_max_body_bytes")]
     max_body_bytes: usize,
     /// Maximum bytes relayed for one streaming response.
-    #[serde(default = "default_max_stream_bytes")]
+    #[serde(default = "defaults::default_max_stream_bytes")]
     max_stream_bytes: usize,
     /// Maximum idle gap between two streaming chunks.
-    #[serde(default = "default_stream_chunk_timeout_secs")]
+    #[serde(default = "defaults::default_stream_chunk_timeout_secs")]
     stream_chunk_timeout_secs: u64,
     /// Hard ceiling on the wall-clock lifetime of one streamed response.
-    #[serde(default = "default_max_stream_duration_secs")]
+    #[serde(default = "defaults::default_max_stream_duration_secs")]
     max_stream_duration_secs: u64,
     /// Idle upstream connections kept per authority + policy digest.
-    #[serde(default = "default_max_idle_per_host")]
+    #[serde(default = "defaults::default_max_idle_per_host")]
     max_idle_per_host: usize,
     /// Age after which an idle pooled connection is evicted.
-    #[serde(default = "default_idle_timeout_secs")]
+    #[serde(default = "defaults::default_idle_timeout_secs")]
     idle_timeout_secs: u64,
     /// Maximum simultaneously in-flight proxy requests.
-    #[serde(default = "default_max_concurrent_requests")]
+    #[serde(default = "defaults::default_max_concurrent_requests")]
     max_concurrent_requests: usize,
     /// Maximum simultaneously relaying streaming responses.
-    #[serde(default = "default_max_concurrent_streams")]
+    #[serde(default = "defaults::default_max_concurrent_streams")]
     max_concurrent_streams: usize,
     /// Total wall-clock budget for one non-streaming request (connect + send +
     /// read), covering the case where every individual step is within its own
     /// timeout but the sum is not.
-    #[serde(default = "default_request_timeout_secs")]
+    #[serde(default = "defaults::default_request_timeout_secs")]
     request_timeout_secs: u64,
     /// Budget for one upstream TCP connect attempt.
-    #[serde(default = "default_connect_timeout_secs")]
+    #[serde(default = "defaults::default_connect_timeout_secs")]
     connect_timeout_secs: u64,
     /// Paths the proxy will forward. Empty means `/mcp` only; a configured
     /// list replaces the default. Paths are matched exactly after decoding.
@@ -222,12 +161,12 @@ pub struct Policy {
     /// When true, a failed audit write rejects the request (503). When false,
     /// the request proceeds and the failure is reported on stderr and in
     /// metrics. Either way a write failure is never silent.
-    #[serde(default = "default_true")]
+    #[serde(default = "defaults::default_true")]
     audit_fail_closed: bool,
     /// Health and metrics endpoints respond only to loopback peers unless this
     /// is enabled. They never carry secrets, but they reveal policy digests,
     /// upstream addresses, and rejection counters.
-    #[serde(default = "default_false")]
+    #[serde(default = "defaults::default_false")]
     allow_remote_health_metrics: bool,
     /// Optional PEM bundle trusted in addition to the Mozilla roots.
     #[serde(default)]
@@ -259,440 +198,7 @@ impl Policy {
         policy.validate()?;
         Ok(policy)
     }
-
-    pub fn schema_version(&self) -> u32 {
-        self.schema_version
-    }
-
-    pub fn deployment_mode(&self) -> &DeploymentMode {
-        &self.deployment_mode
-    }
-
-    pub fn is_secure_mode(&self) -> bool {
-        self.deployment_mode == DeploymentMode::Secure
-    }
-
-    pub fn allow_classical_fallback(&self) -> bool {
-        self.allow_classical_fallback
-    }
-
-    pub fn require_ml_dsa(&self) -> bool {
-        self.require_ml_dsa
-    }
-
-    pub fn replay_window_secs(&self) -> u64 {
-        self.replay_window_secs
-    }
-
-    pub fn revoked_key_sha3(&self) -> &[String] {
-        &self.revoked_key_sha3
-    }
-
-    pub fn allowed_key_sha3(&self) -> &[String] {
-        &self.allowed_key_sha3
-    }
-
-    pub fn max_replay_entries(&self) -> usize {
-        self.max_replay_entries
-    }
-
-    pub fn replay_state_path(&self) -> Option<&Path> {
-        self.replay_state_path.as_deref()
-    }
-
-    pub fn max_body_bytes(&self) -> usize {
-        self.max_body_bytes
-    }
-
-    pub fn max_stream_bytes(&self) -> usize {
-        self.max_stream_bytes
-    }
-
-    pub fn stream_chunk_timeout_secs(&self) -> u64 {
-        self.stream_chunk_timeout_secs
-    }
-
-    pub fn max_stream_duration_secs(&self) -> u64 {
-        self.max_stream_duration_secs
-    }
-
-    pub fn max_idle_per_host(&self) -> usize {
-        self.max_idle_per_host
-    }
-
-    pub fn idle_timeout_secs(&self) -> u64 {
-        self.idle_timeout_secs
-    }
-
-    pub fn max_concurrent_requests(&self) -> usize {
-        self.max_concurrent_requests
-    }
-
-    pub fn max_concurrent_streams(&self) -> usize {
-        self.max_concurrent_streams
-    }
-
-    pub fn request_timeout_secs(&self) -> u64 {
-        self.request_timeout_secs
-    }
-
-    pub fn connect_timeout_secs(&self) -> u64 {
-        self.connect_timeout_secs
-    }
-
-    pub fn allowed_paths(&self) -> &[String] {
-        &self.allowed_paths
-    }
-
-    pub fn audit_fail_closed(&self) -> bool {
-        self.audit_fail_closed
-    }
-
-    pub fn allow_remote_health_metrics(&self) -> bool {
-        self.allow_remote_health_metrics
-    }
-
-    pub fn upstream_ca_pem(&self) -> Option<&Path> {
-        self.upstream_ca_pem.as_deref()
-    }
-
-    pub fn allowed_methods(&self) -> &[String] {
-        &self.allowed_methods
-    }
-
-    /// True when `method` is in the configured `allowed_methods` list.
-    pub fn is_method_allowed(&self, method: &str) -> bool {
-        self.allowed_methods_set.contains(method)
-    }
-
-    /// SHA3-256 of the exact policy bytes, for operator pinning and audit.
-    pub fn sha3_hex(&self) -> &str {
-        &self.raw_sha3
-    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use http::header::HeaderValue;
-    use http::HeaderMap;
-    use http::HeaderName;
-
-    const VALID: &str = r#"
-schema_version = 1
-allow_classical_fallback = false
-require_ml_dsa = true
-replay_window_secs = 300
-revoked_key_sha3 = []
-"#;
-
-    // Development mode with an empty allowlist must still refuse a fingerprint
-    // it cannot check against revocation.
-    #[test]
-    fn malformed_fingerprint_is_never_allowed() {
-        let policy = Policy::parse(VALID).unwrap();
-        assert!(!policy.is_secure_mode());
-        assert!(policy.is_key_allowed(&"ab".repeat(32)));
-        assert!(!policy.is_key_allowed(""));
-        assert!(!policy.is_key_allowed(&"ab".repeat(31)));
-        assert!(!policy.is_key_allowed(&"zz".repeat(32)));
-    }
-
-    #[test]
-    fn parses_valid_policy_and_pins_digest() {
-        let policy = Policy::parse(VALID).unwrap();
-        assert!(!policy.allow_classical_fallback());
-        assert!(policy.require_ml_dsa());
-        assert_eq!(policy.replay_window_secs(), 300);
-        assert_eq!(policy.sha3_hex().len(), 64);
-        assert!(policy.revoked_key_sha3().is_empty());
-        assert!(policy.allowed_key_sha3().is_empty());
-        assert!(policy.replay_state_path().is_none());
-        assert!(policy.upstream_ca_pem().is_none());
-        assert_eq!(policy.max_replay_entries(), 100_000);
-        assert_eq!(policy.max_body_bytes(), 2 * 1024 * 1024);
-        assert_eq!(policy.max_stream_bytes(), 8 * 1024 * 1024);
-        assert_eq!(policy.stream_chunk_timeout_secs(), 15);
-        assert_eq!(policy.max_stream_duration_secs(), 300);
-        assert_eq!(policy.max_idle_per_host(), 8);
-        assert_eq!(policy.idle_timeout_secs(), 60);
-        assert_eq!(policy.max_concurrent_requests(), 64);
-        assert_eq!(policy.max_concurrent_streams(), 32);
-        assert_eq!(policy.request_timeout_secs(), 30);
-        assert_eq!(policy.connect_timeout_secs(), 10);
-        assert!(policy.audit_fail_closed());
-        assert!(!policy.allow_remote_health_metrics());
-        assert_eq!(policy.allowed_paths(), ["/mcp".to_string()]);
-    }
-
-    #[test]
-    fn rejects_unknown_fields() {
-        let text = format!("{VALID}\nallow_everything = true\n");
-        assert!(Policy::parse(&text).is_err());
-    }
-
-    #[test]
-    fn rejects_zero_and_absurd_windows() {
-        let zero = VALID.replace("replay_window_secs = 300", "replay_window_secs = 0");
-        assert!(Policy::parse(&zero).is_err());
-        let huge = VALID.replace("replay_window_secs = 300", "replay_window_secs = 999999999");
-        assert!(Policy::parse(&huge).is_err());
-    }
-
-    #[test]
-    fn rejects_malformed_revocation_entries() {
-        let bad = VALID.replace("revoked_key_sha3 = []", "revoked_key_sha3 = [\"abc\"]");
-        assert!(Policy::parse(&bad).is_err());
-    }
-
-    #[test]
-    fn normalizes_and_matches_revocations() {
-        let fingerprint = "ab".repeat(32);
-        let upper = fingerprint.to_uppercase();
-        let text = VALID.replace(
-            "revoked_key_sha3 = []",
-            &format!("revoked_key_sha3 = [\"{upper}\"]"),
-        );
-        let policy = Policy::parse(&text).unwrap();
-        assert_eq!(policy.revoked_key_sha3()[0], fingerprint);
-        assert!(policy.is_revoked(&fingerprint));
-        assert!(!policy.is_revoked(&"cd".repeat(32)));
-    }
-
-    #[test]
-    fn detects_override_headers_case_insensitively() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static("x-allow-classical"),
-            HeaderValue::from_static("true"),
-        );
-        assert_eq!(
-            find_policy_override(&headers).as_deref(),
-            Some("x-allow-classical")
-        );
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static("x-skip-verify"),
-            HeaderValue::from_static("1"),
-        );
-        assert!(find_policy_override(&headers).is_some());
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static("x-qsentinel-override-downgrade"),
-            HeaderValue::from_static("1"),
-        );
-        assert!(find_policy_override(&headers).is_some());
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            HeaderName::from_static("x-request-id"),
-            HeaderValue::from_static("7"),
-        );
-        assert!(find_policy_override(&headers).is_none());
-    }
-
-    #[test]
-    fn allowlist_rotation_and_revocation_precedence() {
-        let allowed = "aa".repeat(32);
-        let revoked = "bb".repeat(32);
-        let outsider = "cc".repeat(32);
-        let base = VALID.replace("revoked_key_sha3 = []\n", "");
-        let text = format!(
-            "{base}\nallowed_key_sha3 = [\"{allowed}\", \"{revoked}\"]\nrevoked_key_sha3 = [\"{revoked}\"]\n"
-        );
-        let policy = Policy::parse(&text).unwrap();
-        assert!(policy.is_key_allowed(&allowed));
-        assert!(!policy.is_key_allowed(&revoked));
-        assert!(policy.is_revoked(&revoked));
-        assert!(!policy.is_key_allowed(&outsider));
-    }
-
-    #[test]
-    fn empty_allowlist_accepts_any_non_revoked_key() {
-        let policy = Policy::parse(VALID).unwrap();
-        assert!(policy.is_key_allowed(&"dd".repeat(32)));
-        let revoked = "ee".repeat(32);
-        let base = VALID.replace("revoked_key_sha3 = []\n", "");
-        let text = format!("{base}\nrevoked_key_sha3 = [\"{revoked}\"]\n");
-        let policy = Policy::parse(&text).unwrap();
-        assert!(!policy.is_key_allowed(&revoked));
-    }
-
-    #[test]
-    fn new_capacity_and_stream_fields_are_bounded() {
-        for (field, value) in [
-            ("max_replay_entries", "0"),
-            ("max_body_bytes", "0"),
-            ("max_stream_bytes", "0"),
-            ("stream_chunk_timeout_secs", "0"),
-            ("max_stream_duration_secs", "0"),
-            ("idle_timeout_secs", "0"),
-            ("max_idle_per_host", "65"),
-            ("max_concurrent_requests", "0"),
-            ("max_concurrent_streams", "0"),
-            ("request_timeout_secs", "0"),
-            ("connect_timeout_secs", "0"),
-        ] {
-            let text = format!("{VALID}\n{field} = {value}\n");
-            assert!(Policy::parse(&text).is_err(), "{field} = {value} accepted");
-        }
-        let text = format!("{VALID}\nreplay_state_path = \"replay.jsonl\"\n");
-        let policy = Policy::parse(&text).unwrap();
-        assert_eq!(
-            policy.replay_state_path().unwrap().to_string_lossy(),
-            "replay.jsonl"
-        );
-    }
-
-    #[test]
-    fn stream_limit_cannot_exceed_request_limit() {
-        let text = format!("{VALID}\nmax_concurrent_requests = 4\nmax_concurrent_streams = 8\n");
-        assert!(Policy::parse(&text).is_err());
-        let text = format!("{VALID}\nmax_concurrent_requests = 4\nmax_concurrent_streams = 4\n");
-        assert!(Policy::parse(&text).is_ok());
-    }
-
-    #[test]
-    fn connect_timeout_cannot_exceed_request_timeout() {
-        let text = format!("{VALID}\nrequest_timeout_secs = 5\nconnect_timeout_secs = 10\n");
-        assert!(Policy::parse(&text).is_err());
-    }
-
-    #[test]
-    fn rejects_malformed_allowlist_entries() {
-        let bad = format!("{VALID}\nallowed_key_sha3 = [\"nothex\"]\n");
-        assert!(Policy::parse(&bad).is_err());
-    }
-
-    #[test]
-    fn path_allowlist_defaults_and_validates() {
-        let policy = Policy::parse(VALID).unwrap();
-        assert!(policy.is_path_allowed("/mcp"));
-        assert!(!policy.is_path_allowed("/admin"));
-        assert!(!policy.is_path_allowed("/mcp/extra"));
-
-        let text = format!("{VALID}\nallowed_paths = [\"/mcp\", \"/rpc\"]\n");
-        let policy = Policy::parse(&text).unwrap();
-        assert!(policy.is_path_allowed("/mcp"));
-        assert!(policy.is_path_allowed("/rpc"));
-        assert!(!policy.is_path_allowed("/rpc/"));
-
-        for bad in ["mcp", "/mcp?x=1", "/mcp#frag", "/mcp\n"] {
-            let text = format!(
-                "{VALID}\nallowed_paths = [\"{}\"]\n",
-                bad.replace('\n', "\\n")
-            );
-            assert!(Policy::parse(&text).is_err(), "accepted path `{bad}`");
-        }
-    }
-
-    #[test]
-    fn shipped_example_policy_parses() {
-        let policy = Policy::parse(include_str!("../../policy.example.toml")).unwrap();
-        assert!(!policy.allow_classical_fallback());
-        assert!(policy.require_ml_dsa());
-        assert!(policy.allowed_key_sha3().is_empty());
-        assert!(policy.revoked_key_sha3().is_empty());
-    }
-
-    #[test]
-    fn development_mode_accepts_empty_allowlist() {
-        let policy = Policy::parse(VALID).unwrap();
-        // Default is development mode.
-        assert_eq!(policy.deployment_mode(), &DeploymentMode::Development);
-        assert!(!policy.is_secure_mode());
-        // Empty allowlist ok in development mode.
-        assert!(policy.is_key_allowed(&"aa".repeat(32)));
-    }
-
-    #[test]
-    fn secure_mode_rejects_empty_allowlist() {
-        let text = format!("{VALID}\ndeployment_mode = \"secure\"\n");
-        let err = Policy::parse(&text).unwrap_err();
-        assert!(
-            matches!(err, PolicyError::Invalid(ref msg) if msg.contains("non-empty allowed_key_sha3")),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn secure_mode_with_populated_allowlist_accepted() {
-        let fingerprint = "aa".repeat(32);
-        let text = format!(
-            "{VALID}\ndeployment_mode = \"secure\"\nallowed_key_sha3 = [\"{fingerprint}\"]\n"
-        );
-        let policy = Policy::parse(&text).unwrap();
-        assert!(policy.is_secure_mode());
-        assert!(policy.is_key_allowed(&fingerprint));
-        assert!(!policy.is_key_allowed(&"bb".repeat(32)));
-    }
-
-    #[test]
-    fn secure_mode_empty_allowlist_still_denies_at_runtime() {
-        // Simulate a policy that bypassed validation (e.g. via test construction).
-        // The runtime deny should fire even without the startup error.
-        let text = VALID.to_string();
-        let mut policy = Policy::parse(&text).unwrap();
-        // Force secure mode without going through validate (white-box test).
-        policy.deployment_mode = DeploymentMode::Secure;
-        assert!(!policy.is_key_allowed(&"aa".repeat(32)));
-    }
-
-    #[test]
-    fn allowed_methods_default_covers_standard_mcp() {
-        let policy = Policy::parse(VALID).unwrap();
-        for method in DEFAULT_ALLOWED_METHODS {
-            assert!(
-                policy.is_method_allowed(method),
-                "default allowed_methods missing: {method}"
-            );
-        }
-        assert!(!policy.is_method_allowed("admin/reset"));
-        assert!(!policy.is_method_allowed(""));
-    }
-
-    #[test]
-    fn allowed_methods_custom_list_replaces_default() {
-        let text = format!("{VALID}\nallowed_methods = [\"tools/list\", \"tools/call\"]\n");
-        let policy = Policy::parse(&text).unwrap();
-        assert!(policy.is_method_allowed("tools/list"));
-        assert!(policy.is_method_allowed("tools/call"));
-        assert!(!policy.is_method_allowed("initialize"));
-        assert!(!policy.is_method_allowed("resources/read"));
-    }
-
-    #[test]
-    fn allowed_methods_empty_list_denies_everything() {
-        let text = format!("{VALID}\nallowed_methods = []\n");
-        let policy = Policy::parse(&text).unwrap();
-        assert!(!policy.is_method_allowed("tools/list"));
-        assert!(!policy.is_method_allowed("initialize"));
-        assert_eq!(policy.allowed_methods().len(), 0);
-    }
-
-    #[test]
-    fn allowed_methods_rejects_control_characters() {
-        // TOML literal strings cannot contain control characters; test with
-        // the validation logic directly by inserting a method with a newline.
-        let mut policy = Policy::parse(VALID).unwrap();
-        policy.allowed_methods = vec!["tools/list\ncmd".to_string()];
-        // Re-validate by calling parse on a string with the bad method.
-        // Since TOML would reject the literal, we test the validator directly:
-        policy.allowed_methods_set.clear();
-        // Reconstruct via raw manipulation — just test that the raw list
-        // with a control char would be caught if validate were called again.
-        // Validate the char check logic:
-        let has_control = "tools/list\ncmd".bytes().any(|b| b.is_ascii_control());
-        assert!(has_control, "test method should contain a control char");
-    }
-
-    #[test]
-    fn allowed_methods_deduplicates_entries() {
-        let text =
-            format!("{VALID}\nallowed_methods = [\"tools/list\", \"tools/list\", \"ping\"]\n");
-        let policy = Policy::parse(&text).unwrap();
-        assert_eq!(policy.allowed_methods().len(), 2);
-    }
-}
+mod tests;

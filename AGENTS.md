@@ -1,91 +1,70 @@
 # AGENTS.md
 
-Guidance for coding agents working in this repository. For using q-sentinel as a
-tool (deploying, signing, debugging rejections), read `SKILL.md` instead.
+Contributor contract for coding agents. Module layout and enforcement
+guarantees are in `README.md`; operating the proxy is in `SKILL.md`. Rust
+edition 2021, MSRV 1.85.
 
-## What this is
+## Gates
 
-q-sentinel is a fail-closed local proxy and ML-DSA-65 envelope verifier for MCP
-JSON-RPC traffic, written in Rust (edition 2021, MSRV 1.85). Versions 0.3.0 and
-later use envelope v2. Do not change the signed message layout without updating
-`docs/ENVELOPE-V2.md`, the version header, and the tests together.
-
-## Layout
-
-```
-src/policy/mod.rs      Policy struct, defaults, load/parse, accessors, tests
-src/policy/validate.rs load-time validation and normalization
-src/policy/eval.rs     revocation/allowlist precedence, path/method checks, overrides
-src/policy/error.rs    PolicyError
-src/crypto/mod.rs      constants, CryptoError, EnvelopeContext, generate_nonce, unix_now (fallible)
-src/crypto/envelope.rs envelope v2 canonical message builder
-src/crypto/keys.rs     body_digest, fingerprint helpers
-src/crypto/replay/     ReplayGuard (mod.rs) and WAL file helpers (wal.rs)
-src/crypto/sig.rs      EnvelopeKeypair, verify_signature (ML-DSA-65)
-src/audit.rs           locked SHA3-256 hash-chained JSONL audit log
-src/proxy/             axum server, upstream pool, TLS group enforcement, streaming
-src/main.rs            CLI: keygen, proxy, sign, audit-check
-tests/adversarial_harness.rs         thin entry point (uses #[path] to load submodules)
-tests/adversarial_harness/helpers.rs shared mock upstream, proxy guard, sign helpers
-tests/adversarial_harness/*.rs       threat-scoped test modules (transport, replay, …)
-site/index.html        static project page (served by Vercel, see below)
-docs/                  envelope spec, threat model, security findings
-docs/archive/          superseded planning and implementation logs (non-normative)
-```
-
-## Commands
-
-CI runs these, in this order. Run all of them before pushing:
+Run these before pushing. CI runs the same checks and fails on any of them,
+including format drift:
 
 ```
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
-cargo test --release
+cargo test --release            # fat LTO, slow build
 ```
 
-`cargo fmt` fixes formatting. CI fails on format drift even when tests pass.
-The release profile uses fat LTO, so a release build is slow (about 2 minutes).
-Verification timing: `cargo test --release --lib -- --nocapture verify_cost`.
+A CI test filter must match exactly one test. A filter that matches nothing
+passes silently.
 
 ## Invariants that must not regress
 
-- Fail closed. Any error in verification, replay recording or audit writing must
-  reject the request (audit writes answer `503` unless `audit_fail_closed =
-  false`).
-- A nonce is durable (fsynced) before the request is accepted. Group commit is
-  allowed; acknowledging before the sync is not.
-- A failed upstream send is never retried. It answers `502 send_ambiguous`.
-- Policy is immutable after load. No header, JSON-RPC field or upstream response
-  may change it. Unknown policy keys are rejected.
-- Revocation beats the allowlist.
-- New upstream connections must negotiate `X25519MLKEM768` unless
+Each invariant has a test. Changing one means changing that test on purpose.
+
+- **Fail closed.** An error in verification, replay recording, the clock or an
+  audit write rejects the request. An audit failure answers `503` unless
+  `audit_fail_closed = false`. Nothing is forwarded because of an error.
+- **No silent fallbacks.** No `unwrap_or(0)` on time, and no ignored `Result`
+  on a write or rollback. If an append fails and rolling it back also fails,
+  refuse further writes.
+- **Bounded input.** Every untrusted length is capped before allocation:
+  headers, body, envelope fields, stream bytes, audit `detail`
+  (`MAX_DETAIL_BYTES`), state-file lines (`bounded_io`), and live replay
+  entries.
+- **Durability.** A nonce is fsynced before the request is accepted. Group
+  commit is allowed; acknowledging before the sync is not.
+- **Replay retention.** A nonce is kept until `now + 2·window + 1`
+  (`nonce_outlives_its_last_fresh_second`).
+- **No retry** after a failed upstream send (`502 send_ambiguous`).
+- **Immutable policy.** No header, JSON-RPC field or upstream response changes
+  it. Unknown keys are rejected. Revocation beats the allowlist.
+- **PQ TLS.** New upstream connections must negotiate `X25519MLKEM768` unless
   `allow_classical_fallback = true`.
-- Blocking disk work (WAL and audit fsync) runs under `spawn_blocking`, not on
-  the async reactor.
-- The decoded verifying-key cache in `src/crypto/sig.rs` holds public data only and is
-  bounded. It must never change a verification verdict.
+- **Reactor hygiene.** WAL and audit fsync run under `spawn_blocking`.
+- **Key cache.** The decoded verifying-key cache (`src/crypto/sig.rs`) holds
+  public data only, is bounded, and never changes a verdict.
+- **Wire format.** Changing the signed message means updating
+  `docs/ENVELOPE-V2.md`, the version header and the tests together.
 
-## Style and process
+## Process
 
-- Keep changes minimal and match the surrounding code. Do not add dependencies
-  without a reason; this is a security tool.
-- Add a test with every behavior change. Adversarial cases go in
-  `tests/adversarial_harness.rs`; unit tests live beside the code.
-- Report measurements as measured. Do not claim a speedup you did not run, and
-  say when a change showed no gain (the nonce-WAL group commit showed none on a
-  fast NVMe disk).
-- Commits are authored by the repository owner only. Do not add
-  `Co-Authored-By` trailers or any tool attribution to commits or releases.
-- Do not force-push `main` without the owner asking for it. Fetch first, since
-  the owner also edits on GitHub.
+- Keep changes minimal and add no dependency without a reason.
+- Every behavior change gets a test: unit tests beside the code (or in the
+  module's `tests.rs`), live cases in `tests/adversarial_harness/<threat>.rs`.
+- Record each fixed issue in `docs/SECURITY-FINDINGS.md` with its proof.
+- Report measurements as measured. Never quote a number you did not run.
+- Commits are authored by the repository owner only. Add no `Co-Authored-By`
+  trailer or tool attribution to commits or releases.
+- Fetch before pushing, since the owner also edits on GitHub. Never
+  force-push `main` unless asked.
 
 ## Website and releases
 
-- `site/index.html` is a self-contained static page. `vercel.json` at the repo
-  root serves `site/`. The live URL is https://q-sentinel-mcp.vercel.app.
-- Pushing to `main` triggers a Vercel deployment through the GitHub
-  integration. Keep `vercel.json` pointing at `site/`, or the site returns 404.
-- A release is a git tag `vX.Y.Z` plus a GitHub release. Earlier releases attach
-  `q-sentinel-X.Y.Z-windows-x86_64.zip` and `checksums.txt`. Bump `version` in
-  `Cargo.toml` (and `Cargo.lock`) first.
+- The site is `index.html` on the separate `website` branch, which also holds
+  its `vercel.json`. A push there deploys https://q-sentinel-mcp.vercel.app.
+  `main` has no site files.
+- A release is: bump `version` in `Cargo.toml` and `Cargo.lock`, wait for CI to
+  pass, push tag `vX.Y.Z`, then create a GitHub release with
+  `q-sentinel-X.Y.Z-windows-x86_64.zip` and `checksums.txt` (SHA-256).

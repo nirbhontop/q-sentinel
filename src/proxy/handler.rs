@@ -309,6 +309,9 @@ async fn block(
     detail: &str,
 ) -> Response<Body> {
     state.metrics.inc_outcome(outcome);
+    // Same cap the audit log applies, so client and log see the same text.
+    let detail = crate::audit::cap_detail(detail);
+    let detail = detail.as_ref();
     let payload = json!({
         "error": "q_sentinel_blocked",
         "event": event,

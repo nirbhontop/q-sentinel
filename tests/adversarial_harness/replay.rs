@@ -172,3 +172,33 @@ async fn test_nonce_case_and_cache_exhaustion() {
     );
     verify_chain(&proxy.audit_path).unwrap();
 }
+
+/// Replay rollover against a live proxy with a 1 s window. The nonce is kept
+/// for 2·window + 1 = 3 s. After 3.5 s the nonce may be gone from the cache,
+/// so the replay has to be stopped by the timestamp check instead. It is: the
+/// rejection is `timestamp_out_of_window`, and nothing reaches the upstream.
+/// The exact-second edge is pinned by the unit test
+/// `nonce_outlives_its_last_fresh_second`; over a socket it would be flaky.
+#[tokio::test]
+async fn test_replay_after_retention_rollover_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy_with(dir.path(), &upstream, &[], "replay_window_secs = 1\n");
+
+    let headers = sign_headers(&keypair, BODY);
+    let (status, body) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::OK, "response: {body}");
+
+    tokio::time::sleep(std::time::Duration::from_millis(3_500)).await;
+    let (status, body) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "replay accepted: {body}");
+    assert!(body.contains("timestamp_out_of_window"), "{body}");
+    assert_eq!(upstream.received().len(), 1);
+
+    // A freshly signed request still works after the rollover.
+    let headers = sign_headers(&keypair, BODY);
+    let (status, body) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::OK, "response: {body}");
+    assert_eq!(upstream.received().len(), 2);
+}

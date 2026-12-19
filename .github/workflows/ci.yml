@@ -51,6 +51,11 @@ jobs:
         run: |
           cargo test --release --lib -- --exact crypto::sig::tests::verify_cost_is_measured_not_guessed --nocapture 2>&1 | tee verify_cost.log
           grep -q "test result: ok. 1 passed" verify_cost.log
+      # Linux-only fault test (/dev/full). Guard against it being compiled out.
+      - name: Audit sink failure test ran
+        run: |
+          cargo test --release --test adversarial_harness -- --exact audit_fail_closed::test_unwritable_audit_sink_fails_closed 2>&1 | tee audit_sink.log
+          grep -q "test result: ok. 1 passed" audit_sink.log
 
   audit:
     name: Dependency audit

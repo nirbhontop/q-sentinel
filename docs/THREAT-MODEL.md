@@ -1,6 +1,6 @@
 # q-sentinel threat model
 
-Version: 0.3.0 (envelope v2). This document states what q-sentinel defends
+Version: 0.4.3 (envelope v2). This document states what q-sentinel defends
 against, what it assumes, and what it does not cover.
 
 ## 1. What q-sentinel is
@@ -197,8 +197,10 @@ Non-goals for the crypto layer:
 
 - Confidentiality of client-to-proxy traffic; q-sentinel does not terminate TLS.
 - Client authentication and per-client authorization.
-- Authorization of individual MCP tools or JSON-RPC methods; that belongs to
-  the upstream server.
+- Per-tool and per-key authorization. `allowed_methods` gates JSON-RPC methods
+  (`src/proxy/enforce.rs`), but the tool named in `tools/call` and its
+  arguments are not checked, and every allowed key gets the same methods
+  (`docs/AUTHORIZATION.md`).
 - Remote attestation of the upstream or of the proxy binary.
 - Protection against a compromised host, root/admin attacker, or memory
   scraper.
@@ -231,3 +233,9 @@ Any change to this codebase should preserve these, with a test:
 8. Metrics carry no secrets and have fixed label cardinality.
 9. Loopback is the default listener; remote exposure is explicit and warned
    about.
+10. Every untrusted length is capped before allocation: headers (64 KiB), body
+    (`max_body_bytes`), envelope fields, stream bytes, audit `detail` (1 KiB,
+    in the log and the response), and local state-file lines (64 KiB audit,
+    1 KiB replay record). Replay startup fails once live entries exceed
+    `max_replay_entries`.
+11. A clock before the Unix epoch is an error, never timestamp `0`.

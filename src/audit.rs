@@ -25,7 +25,9 @@
 //! lifetime; a second process that tries to open the same log fails closed.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
+
+use crate::bounded_io::read_line_bounded;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -37,6 +39,31 @@ use thiserror::Error;
 
 const GENESIS_HASH: [u8; 32] = [0u8; 32];
 const FIELD_SEPARATOR: u8 = 0x1f;
+
+/// Longest `detail` written to the log. Details can echo client input (a
+/// JSON-RPC method, a path, a header name), so they are capped at the single
+/// write choke point. Longer values keep a prefix and a byte count.
+pub const MAX_DETAIL_BYTES: usize = 1024;
+
+/// Longest line `verify_chain` accepts. A capped entry is far below this even
+/// with worst-case JSON escaping (6 bytes per control character).
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// Cap `detail` at `MAX_DETAIL_BYTES` on a UTF-8 boundary.
+pub(crate) fn cap_detail(detail: &str) -> std::borrow::Cow<'_, str> {
+    if detail.len() <= MAX_DETAIL_BYTES {
+        return std::borrow::Cow::Borrowed(detail);
+    }
+    let mut end = MAX_DETAIL_BYTES;
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    std::borrow::Cow::Owned(format!(
+        "{}...[truncated {} bytes]",
+        &detail[..end],
+        detail.len() - end
+    ))
+}
 
 #[derive(Debug, Error)]
 pub enum AuditError {
@@ -152,6 +179,8 @@ impl AuditLog {
     /// Append one event. The line is flushed and fsynced before returning so a
     /// blocked request survives an immediate process kill or power loss.
     pub fn record(&self, event: &str, detail: &str) -> Result<(), AuditError> {
+        let detail = cap_detail(detail);
+        let detail = detail.as_ref();
         let mut state = self.state.lock().map_err(|_| AuditError::Poisoned)?;
         if state.broken {
             return Err(AuditError::Unrecoverable);
@@ -247,17 +276,28 @@ pub fn verify_chain(path: impl AsRef<Path>) -> Result<AuditReport, AuditError> {
     let mut expected_seq = 1u64;
     let mut count = 0u64;
 
-    for (index, line) in reader.lines().enumerate() {
-        let line_number = index as u64 + 1;
-        let line = line?;
-        if line.trim().is_empty() {
+    let mut reader = reader;
+    let mut line = Vec::new();
+    let mut line_number = 0u64;
+    loop {
+        line_number += 1;
+        let more = read_line_bounded(&mut reader, &mut line, MAX_LINE_BYTES).map_err(|error| {
+            AuditError::BrokenChain {
+                line: line_number,
+                reason: error.to_string(),
+            }
+        })?;
+        if !more {
+            break;
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
             return Err(AuditError::BrokenChain {
                 line: line_number,
                 reason: "blank line in audit log".into(),
             });
         }
         let entry: AuditEntry =
-            serde_json::from_str(&line).map_err(|error| AuditError::BrokenChain {
+            serde_json::from_slice(&line).map_err(|error| AuditError::BrokenChain {
                 line: line_number,
                 reason: format!("line is not a valid audit entry: {error}"),
             })?;
@@ -360,6 +400,37 @@ mod tests {
             Err(AuditError::Unrecoverable)
         ));
         assert_eq!(verify_chain(&path).unwrap().entries, 1);
+    }
+
+    // Client-controlled details are capped, the cap respects UTF-8, and a
+    // capped entry still verifies.
+    #[test]
+    fn oversized_detail_is_capped_and_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let log = AuditLog::open(&path).unwrap();
+        let huge = format!("method={}", "\u{e9}".repeat(300_000));
+        log.record("jsonrpc_method_denied", &huge).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let entry: AuditEntry = serde_json::from_str(text.trim()).unwrap();
+        assert!(entry.detail.len() < MAX_DETAIL_BYTES + 64);
+        assert!(entry.detail.ends_with("bytes]"));
+        assert_eq!(verify_chain(&path).unwrap().entries, 1);
+        assert_eq!(cap_detail("short"), "short");
+    }
+
+    // A line longer than MAX_LINE_BYTES fails verification without buffering
+    // the whole line.
+    #[test]
+    fn oversized_audit_line_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        std::fs::write(&path, format!("{}\n", "x".repeat(MAX_LINE_BYTES + 1))).unwrap();
+        assert!(matches!(
+            verify_chain(&path),
+            Err(AuditError::BrokenChain { line: 1, .. })
+        ));
+        assert!(AuditLog::open(&path).is_err());
     }
 
     #[test]
