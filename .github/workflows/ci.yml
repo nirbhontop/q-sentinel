@@ -89,3 +89,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get install -y gcc-mingw-w64-x86-64
       - run: cargo build --release --target x86_64-pc-windows-gnu
+
+  verify:
+    name: Verification log (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      # Raw, unedited log; exits 1 on any failed or skipped step, and on Linux
+      # also if the /dev/full audit-sink test did not run and pass.
+      - run: bash scripts/verify.sh
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verification-log-${{ github.sha }}
+          path: .verification/last-run.log
+          if-no-files-found: error

@@ -35,18 +35,37 @@ The script writes, in order:
    - `git rev-parse HEAD` and `HEAD^{tree}`
    - a dirty flag, with `git status --porcelain` when the tree is dirty
    - `uname -srm`
-   - the SHA-256 of `Cargo.lock`
+   - `test_scope`: `linux` or `non-linux` (see section 2a)
+   - the SHA-256 of `Cargo.lock` (`sha256sum`, or `shasum -a 256` on macOS)
+
+   A field that cannot be read is written as `UNAVAILABLE`, and the run fails.
 2. **Raw, unedited output** (stdout and stderr) of each step:
    - `rustc -Vv && cargo -V`
    - `cargo fmt --check`
    - `cargo clippy --all-targets -- -D warnings`
    - `cargo test --all-targets`
 3. **The exit code of each step** (`=== EXIT: <step> = <code> ===`).
-   `SKIPPED` means the tool was not found.
+   `SKIPPED` means a required tool (`rustc` or `cargo`) was not found.
 4. **A summary** that ends in `RESULT: PASS` or `RESULT: FAIL`.
 
 Every step runs even if an earlier one fails, so the log shows all four. The
-script exits 0 only if every step ran and exited 0.
+script exits 0 only if the header is complete and every step ran and exited 0.
+
+### 2a. Host-OS test scope
+
+`audit_fail_closed::test_unwritable_audit_sink_fails_closed` needs `/dev/full`.
+It is compiled only on Linux, so it is **absent from any Windows or macOS
+log**. The log states the scope twice:
+
+- in the header: `test_scope: linux: includes …` or
+  `test_scope: non-linux: EXCLUDES … not full coverage`;
+- in the summary: `linux_only_audit_sink_test: ran, ok` or `not run`, with the
+  host kernel name.
+
+On Linux, a run where that test did not run and pass is a failure. On other
+hosts, a passing result reads `RESULT: PASS (…; non-linux scope, Linux-only
+audit-sink test not covered)`. Never cite a non-Linux log as proof of runtime
+audit-sink fail-closed behavior. CI runs on `ubuntu-latest` and covers it.
 
 Do not edit, trim or reformat the log. When quoting it, quote lines exactly
 and give the `git_commit` from its header.
@@ -81,7 +100,7 @@ only while the log shows the named test passing.
 | `X25519MLKEM768` required; classical only by explicit opt-in | [`src/proxy/upstream/tls.rs`](src/proxy/upstream/tls.rs) | [`downgrade.rs`](tests/adversarial_harness/downgrade.rs) |
 | No retry after a failed send; stream limits including slow client | [`src/proxy/handler.rs`](src/proxy/handler.rs), [`src/proxy/upstream/stream.rs`](src/proxy/upstream/stream.rs) | [`transport.rs`](tests/adversarial_harness/transport.rs) |
 | Rejections are audited; audit write failure answers 503; corrupt or oversized logs refuse startup | [`src/audit.rs`](src/audit.rs), [`src/bounded_io.rs`](src/bounded_io.rs) | [`audit_fail_closed.rs`](tests/adversarial_harness/audit_fail_closed.rs) |
-| A clock before 1970 is an error | [`src/crypto/mod.rs`](src/crypto/mod.rs) `unix_secs` | `clock_before_epoch_is_an_error_not_zero` |
+| A clock before 1970 is an error | [`src/crypto/mod.rs`](src/crypto/mod.rs) `unix_secs` | `crypto::tests::clock_before_epoch_is_an_error_not_zero` ([`src/crypto/mod.rs`](src/crypto/mod.rs), `#[cfg(test)] mod tests`) |
 
 ### UNVERIFIED
 
