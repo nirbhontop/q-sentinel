@@ -105,8 +105,11 @@ audit event and no upstream connection.
     ahead of `now`, so it stays fresh through `now + 2 * window` inclusive.
 14. Request is forwarded.
 
-Steps 8–12 happen before any upstream TCP connection is opened. Step 13 is the
-only step that mutates persistent state, and it happens before forwarding.
+Steps 1–13 all run in `proxy_handler` before `forward` is called, and
+`forward` is what opens or reuses the upstream connection. Tests check this
+at the HTTP level: the mock upstream receives no request after any rejection.
+No test observes TCP connects directly. Step 13 is the only step that changes
+replay state. Any rejection in steps 1–13 also appends to the audit log.
 
 ## 5. Worked example
 
@@ -180,6 +183,8 @@ surface. v2 closes that gap.
   still rejected under an allowlist.
 - **Replay is durable before acceptance.** With `replay_state_path`, the nonce
   record is appended, flushed, and `sync_data`-ed before the request is
-  forwarded. A crash after forwarding but before the sync cannot happen by
-  ordering; a crash during the sync leaves an incomplete trailing record that
-  is truncated on load and was never acknowledged.
+  forwarded. `record_nonce` returns only after the sync, and
+  `verify_envelope` calls it before `forward`; that order is the guarantee.
+  There is no crash-injection test. A torn record at the end of the WAL is
+  truncated on load (`test_torn_replay_wal_across_restart`). An unterminated
+  tail longer than one record is refused at startup, not truncated.

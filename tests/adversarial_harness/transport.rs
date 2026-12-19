@@ -627,3 +627,57 @@ async fn test_concurrency_limit_returns_429() {
 
     first_future.abort();
 }
+
+/// Slow client. The upstream floods; the client takes the response headers
+/// and then never reads the body. Once socket buffers fill, the relay's send
+/// to the client blocks past `stream_chunk_timeout_secs`, and the stream is
+/// cut with `reason=client_send_timeout`. The byte, duration and idle limits
+/// are set high, so they cannot be what fires.
+#[tokio::test]
+async fn test_slow_client_send_timeout_aborts_and_audits() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream_mode(
+        dir.path(),
+        true,
+        Mode::Flood {
+            chunk_size: 64 * 1024,
+        },
+    )
+    .await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy_with(
+        dir.path(),
+        &upstream,
+        &[],
+        "max_stream_bytes = 1073741824\nstream_chunk_timeout_secs = 1\nmax_stream_duration_secs = 120\n",
+    );
+
+    let headers = sign_headers(&keypair, BODY);
+    let request = request_builder(proxy.addr, "/mcp", None, "application/json", &headers)
+        .body(Full::new(Bytes::copy_from_slice(BODY)))
+        .unwrap();
+    let response = client().request(request).await.expect("proxy request");
+    assert_eq!(response.status(), StatusCode::OK);
+    // Hold the body without reading it.
+    let _unread = response;
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !audit_text(&proxy.audit_path).contains("reason=client_send_timeout") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no client_send_timeout abort; audit: {}",
+            audit_text(&proxy.audit_path)
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(audit_events(&proxy.audit_path), vec!["stream_aborted"]);
+    let metrics = get_metrics(proxy.addr).await;
+    assert_eq!(
+        metric(
+            &metrics,
+            "qsentinel_stream_aborted_total{reason=\"client_send_timeout\"}"
+        ),
+        1
+    );
+    verify_chain(&proxy.audit_path).unwrap();
+}

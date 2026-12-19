@@ -360,3 +360,37 @@ async fn test_blocks_duplicate_envelope_header() {
     );
     assert!(upstream.received().is_empty());
 }
+
+/// Algorithm substitution. Keys and signatures sized for other ML-DSA
+/// parameter sets (ML-DSA-44: 1312-byte key, 2420-byte signature; ML-DSA-87:
+/// 2592-byte key, 4627-byte signature) are rejected as malformed before any
+/// verification. Only ML-DSA-65 sizes are accepted.
+#[tokio::test]
+async fn test_blocks_other_ml_dsa_parameter_set_sizes() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+
+    for (key_len, sig_len) in [(1312usize, 2420usize), (2592, 4627)] {
+        for swap_key in [true, false] {
+            let headers: Vec<(String, String)> = sign_headers(&keypair, BODY)
+                .into_iter()
+                .map(|(name, value)| {
+                    let lower = name.to_ascii_lowercase();
+                    if swap_key && lower == "x-qsentinel-pubkey" {
+                        (name, "ab".repeat(key_len))
+                    } else if !swap_key && lower == "x-qsentinel-sig" {
+                        (name, "ab".repeat(sig_len))
+                    } else {
+                        (name, value)
+                    }
+                })
+                .collect();
+            let (status, body) = post(proxy.addr, &headers, BODY).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+            assert!(body.contains("envelope_headers_malformed"), "{body}");
+        }
+    }
+    assert!(upstream.received().is_empty());
+}

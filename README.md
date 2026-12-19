@@ -39,7 +39,7 @@ Each guarantee names the code that enforces it and a test that exercises it
 | A nonce is rejected while its timestamp could be fresh; the cache is capped at `max_replay_entries`; with `replay_state_path` the nonce is fsynced before acceptance | `src/crypto/replay/` | `replay::*`, `src/crypto/replay/tests.rs` |
 | New upstream connections must negotiate `X25519MLKEM768` on TLS 1.3 unless `allow_classical_fallback = true` | `src/proxy/upstream/tls.rs` | `downgrade::*` |
 | A failed upstream send is never retried (`502 send_ambiguous`) | `src/proxy/handler.rs` | `transport::test_ambiguous_send_is_not_retried` |
-| Streams stop at a byte cap, idle gap, lifetime cap, slow client or global stream limit, and each abort is audited | `src/proxy/upstream/stream.rs` | `transport::test_stream_*` |
+| Streams stop at a byte cap, idle gap, lifetime cap, slow client or global stream limit, and each abort is audited | `src/proxy/upstream/stream.rs` | `transport::test_stream_*`, `test_slow_client_send_timeout_aborts_and_audits`, `test_global_stream_limit_rejects_excess_stream` |
 | Every rejection is written to a SHA3-256 hash-chained, fsynced audit log; a failed write answers `503` unless `audit_fail_closed = false` | `src/audit.rs`, `src/proxy/handler.rs` | `audit_fail_closed::*` |
 | A clock before 1970 is an error (`503 clock_unavailable`), never timestamp `0` | `src/crypto/mod.rs` | `crypto::tests::clock_before_epoch_is_an_error_not_zero` |
 

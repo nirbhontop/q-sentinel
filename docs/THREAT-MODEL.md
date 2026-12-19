@@ -174,7 +174,7 @@ implemented in this crate itself.
 | Request signature | ML-DSA-65 (FIPS 204), detached, empty context string | `ml-dsa` 0.1 | `src/crypto/sig.rs` |
 | Signed-message framing | domain tag `q-sentinel-envelope-v2\n` + u32 length-prefixed fields | this crate | `src/crypto/envelope.rs` |
 | Body digest, key fingerprint, audit chain, policy digest | SHA3-256 | `sha3` 0.10 | `src/crypto/keys.rs`, `src/audit.rs`, `src/policy/mod.rs` |
-| Fingerprint and audit-hash comparison | constant-time equality | `subtle` 2 | `src/policy/eval.rs`, `src/audit.rs` |
+| Fingerprint and audit-hash comparison | `subtle::ConstantTimeEq` (not timing-tested; the compared values are public) | `subtle` 2 | `src/policy/eval.rs`, `src/audit.rs` |
 | Nonce generation | OS CSPRNG | `rand` 0.8 (`OsRng`) | `src/crypto/mod.rs` |
 | Upstream transport | TLS 1.3 only, hybrid `X25519MLKEM768` key exchange | `rustls` 0.23 with the `aws-lc-rs` provider | `src/proxy/upstream/tls.rs` |
 | Seed wiping | best-effort zeroization | `zeroize` 1 | `src/crypto/sig.rs`, `src/main.rs` |

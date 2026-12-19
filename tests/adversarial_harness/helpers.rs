@@ -627,3 +627,42 @@ pub async fn raw_request(addr: SocketAddr, request: &str) -> String {
     stream.read_to_end(&mut response).await.unwrap();
     String::from_utf8_lossy(&response).into_owned()
 }
+
+/// Start the proxy on `dir/policy.toml` (already written) and assert it exits
+/// non-zero before binding, with `needle` in stderr.
+pub fn expect_startup_refused(dir: &Path, upstream: &MockUpstream, needle: &str) {
+    let mut child = Command::new(BIN)
+        .arg("proxy")
+        .arg("--policy")
+        .arg(dir.join("policy.toml"))
+        .arg("--listen")
+        .arg("127.0.0.1:0")
+        .arg("--upstream")
+        .arg(format!("https://127.0.0.1:{}", upstream.addr.port()))
+        .arg("--audit-log")
+        .arg(dir.join("audit.jsonl"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn q-sentinel");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            let stderr = child
+                .stderr
+                .take()
+                .map(std::io::read_to_string)
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            assert!(!status.success(), "proxy started; stderr: {stderr}");
+            assert!(stderr.contains(needle), "unexpected stderr: {stderr}");
+            return;
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("proxy did not refuse to start");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}

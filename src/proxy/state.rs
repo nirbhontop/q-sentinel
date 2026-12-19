@@ -70,6 +70,14 @@ pub(super) enum Outcome {
     JsonRpcMethodDenied = 15,
 }
 
+// Metrics index fixed label arrays by enum discriminant. These checks turn a
+// variant added without its label into a compile error instead of a panic on
+// the request path.
+const _: () = assert!(Outcome::JsonRpcMethodDenied as usize + 1 == OUTCOMES.len());
+const _: () = assert!(SigReason::UnsupportedVersion as usize + 1 == SIG_REASONS.len());
+const _: () = assert!(ReplayReason::Poisoned as usize + 1 == REPLAY_ERROR_REASONS.len());
+const _: () = assert!(StreamAbort::ReadError as usize + 1 == STREAM_ABORT_REASONS.len());
+
 #[derive(Clone, Copy)]
 pub(super) enum SigReason {
     MissingHeaders = 0,

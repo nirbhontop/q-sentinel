@@ -36,28 +36,51 @@ pub(super) fn acquire_state_lock(path: &Path) -> Result<std::fs::File, ReplayErr
 /// A crash can leave a final record without its terminating newline. That
 /// record was never acknowledged (fsync happens after the full line write), so
 /// truncating it is safe. Complete malformed records still fail closed.
+///
+/// Only the tail is read: at most one record plus its newline. A torn append
+/// is never longer than one record, so a fragment that is longer is not a
+/// torn append. It is refused (fail closed) instead of being silently dropped.
 pub(super) fn drop_incomplete_trailing_record(path: &Path) -> Result<(), ReplayError> {
+    use std::io::{Read, Seek, SeekFrom};
+
     if !path.exists() {
         return Ok(());
     }
-    let data = std::fs::read(path)?;
-    if data.is_empty() || data.last() == Some(&b'\n') {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    if len == 0 {
         return Ok(());
     }
-    let complete_len = data
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map(|index| index + 1)
-        .unwrap_or(0);
+    let window = len.min(super::load::MAX_RECORD_BYTES as u64 + 1);
+    file.seek(SeekFrom::Start(len - window))?;
+    let mut tail = Vec::with_capacity(window as usize);
+    (&mut file).take(window).read_to_end(&mut tail)?;
+    if tail.last() == Some(&b'\n') {
+        return Ok(());
+    }
+    let complete_len = match tail.iter().rposition(|byte| *byte == b'\n') {
+        Some(index) => len - window + index as u64 + 1,
+        None if window == len => 0,
+        None => {
+            return Err(ReplayError::Persistence(format!(
+                "replay state ends with an unterminated fragment longer than {} bytes; \
+                 not a torn append, refusing to truncate",
+                super::load::MAX_RECORD_BYTES
+            )))
+        }
+    };
     eprintln!(
         "q-sentinel: truncating {} bytes of incomplete trailing replay state",
-        data.len().saturating_sub(complete_len)
+        len - complete_len
     );
-    let file = std::fs::OpenOptions::new().write(true).open(path)?;
-    file.set_len(complete_len as u64)?;
+    file.set_len(complete_len)?;
     file.sync_all()?;
     Ok(())
 }
+
 pub(super) fn rewrite_state(
     path: &Path,
     seen: &HashMap<[u8; NONCE_LEN], u64>,

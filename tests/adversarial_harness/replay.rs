@@ -202,3 +202,50 @@ async fn test_replay_after_retention_rollover_is_rejected() {
     assert_eq!(status, StatusCode::OK, "response: {body}");
     assert_eq!(upstream.received().len(), 2);
 }
+
+/// Torn WAL across a real restart. A short unterminated fragment (a crash
+/// mid-append) is truncated and the nonces before it are still enforced. A
+/// fragment longer than any record cannot be a torn append, so the proxy
+/// refuses to start and leaves the file untouched.
+#[tokio::test]
+async fn test_torn_replay_wal_across_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let state_path = dir.path().join("replay.jsonl");
+    let extra = format!(
+        "replay_state_path = \"{}\"\n",
+        state_path.to_string_lossy().replace('\\', "/")
+    );
+
+    let headers = sign_headers(&keypair, BODY);
+    {
+        let proxy = start_proxy_with(dir.path(), &upstream, &[], &extra);
+        let (status, body) = post(proxy.addr, &headers, BODY).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    // Crash mid-append: a partial record with no newline.
+    let mut wal = std::fs::read(&state_path).unwrap();
+    wal.extend_from_slice(b"{\"nonce\":\"ab");
+    std::fs::write(&state_path, &wal).unwrap();
+    {
+        let proxy = start_proxy_with(dir.path(), &upstream, &[], &extra);
+        let (status, body) = post(proxy.addr, &headers, BODY).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "replay after torn WAL: {body}"
+        );
+        assert!(body.contains("nonce_replay"), "{body}");
+    }
+    assert!(std::fs::read(&state_path).unwrap().ends_with(b"\n"));
+
+    // An unterminated tail longer than any record: refuse, do not truncate.
+    let mut wal = std::fs::read(&state_path).unwrap();
+    wal.extend_from_slice(&[b'x'; 4096]);
+    std::fs::write(&state_path, &wal).unwrap();
+    expect_startup_refused(dir.path(), &upstream, "not a torn append");
+    assert_eq!(std::fs::read(&state_path).unwrap(), wal);
+    assert_eq!(upstream.received().len(), 1);
+}

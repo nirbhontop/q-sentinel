@@ -201,3 +201,24 @@ async fn test_truncated_body_is_rejected_as_framing() {
     assert!(!audit_text(&proxy.audit_path).contains("reason=stream_limit"));
     assert!(upstream.received().is_empty());
 }
+
+/// 0-byte body. Unsigned, it fails the envelope check. Validly signed, it
+/// fails the JSON-RPC check (`body_not_json`). It is never forwarded.
+#[tokio::test]
+async fn test_zero_byte_body_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+
+    let (status, body) = post(proxy.addr, &[], b"").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("envelope_headers_missing"), "{body}");
+
+    let headers = sign_headers(&keypair, b"");
+    let (status, body) = post(proxy.addr, &headers, b"").await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("jsonrpc_method_denied"), "{body}");
+    assert!(body.contains("reason=body_not_json"), "{body}");
+    assert!(upstream.received().is_empty());
+}

@@ -192,6 +192,39 @@ fn incomplete_trailing_record_is_truncated() {
     assert!(!reloaded.contains("{\"nonce\":\"02"));
 }
 
+// A torn first append (no complete record yet) truncates the file to empty.
+#[test]
+fn lone_torn_record_truncates_to_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replay.jsonl");
+    std::fs::write(&path, "{\"nonce\":\"0").unwrap();
+    let guard = ReplayGuard::open(300, 10, Some(&path)).unwrap();
+    assert!(guard.is_empty());
+    assert_eq!(std::fs::read(&path).unwrap(), b"");
+}
+
+// An unterminated tail longer than any record cannot be a torn append. It is
+// refused and left on disk, not silently cut off. Only the tail is read.
+#[test]
+fn overlong_unterminated_tail_fails_closed_without_truncating() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replay.jsonl");
+    let now = unix_now().unwrap();
+    let complete = PersistedNonce {
+        nonce: hex::encode([1u8; NONCE_LEN]),
+        expires_at_unix: now + 10_000,
+    };
+    let mut text = serde_json::to_string(&complete).unwrap();
+    text.push('\n');
+    text.push_str(&"x".repeat(super::load::MAX_RECORD_BYTES + 1));
+    std::fs::write(&path, &text).unwrap();
+    assert!(matches!(
+        ReplayGuard::open(300, 10, Some(&path)),
+        Err(ReplayError::Persistence(_))
+    ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+}
+
 #[test]
 fn oversized_replay_state_on_load_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
