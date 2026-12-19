@@ -22,7 +22,7 @@ async fn test_ambiguous_framing_never_reaches_upstream() {
          connection: close\r\n\r\n0\r\n\r\n";
     let response = raw_request(proxy.addr, smuggled).await;
     assert!(
-        response.starts_with("HTTP/1.1 4"),
+        response.starts_with("HTTP/1.1 400") || response.starts_with("HTTP/1.1 403"),
         "ambiguous framing was not rejected: {response}"
     );
 
@@ -144,4 +144,28 @@ async fn test_remote_listen_requires_explicit_flag() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+// A Connection value the proxy cannot read could hide a nominated hop-by-hop
+// header. It is rejected with the exact framing reason and never forwarded.
+#[tokio::test]
+async fn test_unreadable_connection_header_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nhost: proxy\r\ncontent-length: {}\r\n\
+         content-type: application/json\r\nconnection: x-hop\u{ff}\r\n\
+         connection: close\r\n\r\n{}",
+        BODY.len(),
+        String::from_utf8_lossy(BODY)
+    );
+    let response = raw_request(proxy.addr, &request).await;
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "unreadable Connection header was not rejected: {response}"
+    );
+    wait_for_audit_detail(&proxy.audit_path, "reason=malformed_connection").await;
+    assert!(upstream.received().is_empty());
 }

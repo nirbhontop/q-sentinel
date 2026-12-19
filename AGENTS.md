@@ -6,20 +6,23 @@ tool (deploying, signing, debugging rejections), read `SKILL.md` instead.
 ## What this is
 
 q-sentinel is a fail-closed local proxy and ML-DSA-65 envelope verifier for MCP
-JSON-RPC traffic, written in Rust (edition 2021, MSRV 1.85). Version 0.3.x uses
-envelope v2. Do not change the signed message layout without updating
+JSON-RPC traffic, written in Rust (edition 2021, MSRV 1.85). Versions 0.3.0 and
+later use envelope v2. Do not change the signed message layout without updating
 `docs/ENVELOPE-V2.md`, the version header, and the tests together.
 
 ## Layout
 
 ```
-src/policy.rs          strict TOML policy, allowlist/revocation, override detection
+src/policy/mod.rs      Policy struct, defaults, load/parse, accessors, tests
+src/policy/validate.rs load-time validation and normalization
+src/policy/eval.rs     revocation/allowlist precedence, path/method checks, overrides
+src/policy/error.rs    PolicyError
 src/crypto/mod.rs      constants, CryptoError, EnvelopeContext, generate_nonce, unix_now
 src/crypto/envelope.rs envelope v2 canonical message builder
 src/crypto/keys.rs     body_digest, fingerprint helpers
 src/crypto/replay.rs   ReplayGuard — nonce WAL, TTL eviction, group-commit fsync
 src/crypto/sig.rs      EnvelopeKeypair, verify_signature (ML-DSA-65)
-src/crypto/kem.rs      KEM / TLS group helpers
+src/crypto/kem.rs      empty placeholder (TLS group checks live in src/proxy/upstream.rs)
 src/audit.rs           locked SHA3-256 hash-chained JSONL audit log
 src/proxy/             axum server, upstream pool, TLS group enforcement, streaming
 src/main.rs            CLI: keygen, proxy, sign, audit-check
@@ -28,7 +31,7 @@ tests/adversarial_harness/helpers.rs shared mock upstream, proxy guard, sign hel
 tests/adversarial_harness/*.rs       threat-scoped test modules (transport, replay, …)
 site/index.html        static project page (served by Vercel, see below)
 docs/                  envelope spec, threat model, security findings
-docs/archive/          superseded planning and implementation logs
+docs/archive/          superseded planning and implementation logs (non-normative)
 ```
 
 ## Commands
@@ -38,6 +41,7 @@ CI runs these, in this order. Run all of them before pushing:
 ```
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
+cargo test --all-targets
 cargo test --release
 ```
 
@@ -60,7 +64,7 @@ Verification timing: `cargo test --release --lib -- --nocapture verify_cost`.
   `allow_classical_fallback = true`.
 - Blocking disk work (WAL and audit fsync) runs under `spawn_blocking`, not on
   the async reactor.
-- The decoded verifying-key cache in `crypto.rs` holds public data only and is
+- The decoded verifying-key cache in `src/crypto/sig.rs` holds public data only and is
   bounded. It must never change a verification verdict.
 
 ## Style and process

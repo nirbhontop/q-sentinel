@@ -5,10 +5,14 @@ use super::{
 
 pub(super) const DOMAIN: &[u8] = b"q-sentinel-envelope-v2\n";
 
-fn push_field(message: &mut Vec<u8>, bytes: &[u8]) {
-    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+fn push_field(message: &mut Vec<u8>, bytes: &[u8]) -> Result<(), CryptoError> {
+    // Fields are bounded before this point; a field that does not fit a u32
+    // prefix is rejected rather than encoded with a truncated length.
+    let len =
+        u32::try_from(bytes.len()).map_err(|_| CryptoError::MalformedField("field length"))?;
     message.extend_from_slice(&len.to_be_bytes());
     message.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn canonical_method(method: &str) -> Result<String, CryptoError> {
@@ -88,13 +92,13 @@ pub fn envelope_message(context: &EnvelopeContext<'_>) -> Result<Vec<u8>, Crypto
             + digest.len(),
     );
     message.extend_from_slice(DOMAIN);
-    push_field(&mut message, method.as_bytes());
-    push_field(&mut message, path.as_bytes());
-    push_field(&mut message, query.as_bytes());
-    push_field(&mut message, content_type.as_bytes());
-    push_field(&mut message, timestamp.as_bytes());
-    push_field(&mut message, nonce.as_bytes());
-    push_field(&mut message, &digest);
+    push_field(&mut message, method.as_bytes())?;
+    push_field(&mut message, path.as_bytes())?;
+    push_field(&mut message, query.as_bytes())?;
+    push_field(&mut message, content_type.as_bytes())?;
+    push_field(&mut message, timestamp.as_bytes())?;
+    push_field(&mut message, nonce.as_bytes())?;
+    push_field(&mut message, &digest)?;
     Ok(message)
 }
 

@@ -189,7 +189,11 @@ Any change to this codebase should preserve these, with a test:
 5. Framing headers from the client are never forwarded; the body is re-framed
    from the verified buffer.
 6. Every stream terminates under a byte, idle, lifetime, or global limit, and
-   every abort is audited.
+   every abort is written to the audit log. Response headers are already sent
+   by then, so a failed abort write cannot turn into a `503`: the stream is
+   still cut, and the failure goes to stderr and
+   `qsentinel_audit_failures_total`. `audit_fail_closed` governs rejections
+   only. Successfully forwarded requests are not audited.
 7. Audit and replay files have a single writer, an exclusive lock, and
    fail-closed startup on corruption.
 8. Metrics carry no secrets and have fixed label cardinality.

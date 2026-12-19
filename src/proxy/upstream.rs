@@ -344,15 +344,22 @@ pub(super) fn build_upstream_request(
         .map_err(|_| ForwardFailure::Transport("request_build_failed".to_string()))
 }
 
-pub(super) fn audit_stream_abort(
-    audit: &AuditLog,
+/// Record a stream abort. The stream is already terminated by the caller, so
+/// a failed audit write cannot let more bytes through; it is reported on
+/// stderr and in metrics. The fsyncing write runs under `spawn_blocking`.
+pub(super) async fn audit_stream_abort(
+    audit: &Arc<AuditLog>,
     metrics: &Metrics,
     reason: StreamAbort,
     detail: &str,
 ) {
     metrics.inc_stream_abort(reason);
     let event_detail = format!("reason={} {detail}", STREAM_ABORT_REASONS[reason as usize]);
-    if let Err(error) = audit.record("stream_aborted", &event_detail) {
+    let audit = Arc::clone(audit);
+    let result = tokio::task::spawn_blocking(move || audit.record("stream_aborted", &event_detail))
+        .await
+        .unwrap_or(Err(crate::audit::AuditError::Poisoned));
+    if let Err(error) = result {
         eprintln!("q-sentinel: audit write failed: {error}");
         metrics.inc_audit_failure();
     }
@@ -389,7 +396,8 @@ pub(super) fn streaming_response(
                     &metrics,
                     StreamAbort::DurationCap,
                     &format!("limit_secs={}", max_duration.as_secs()),
-                );
+                )
+                .await;
                 break;
             }
             let remaining = max_duration.saturating_sub(elapsed);
@@ -408,14 +416,16 @@ pub(super) fn streaming_response(
                             &metrics,
                             StreamAbort::DurationCap,
                             &format!("limit_secs={}", max_duration.as_secs()),
-                        );
+                        )
+                        .await;
                     } else {
                         audit_stream_abort(
                             &audit,
                             &metrics,
                             StreamAbort::ChunkTimeout,
                             &format!("timeout_secs={}", chunk_timeout.as_secs()),
-                        );
+                        )
+                        .await;
                     }
                     break;
                 }
@@ -426,7 +436,8 @@ pub(super) fn streaming_response(
                         &metrics,
                         StreamAbort::ReadError,
                         &format!("detail={error}"),
-                    );
+                    )
+                    .await;
                     break;
                 }
                 Ok(Some(Ok(frame))) => {
@@ -440,7 +451,8 @@ pub(super) fn streaming_response(
                             &metrics,
                             StreamAbort::ByteCap,
                             &format!("limit={limit}"),
-                        );
+                        )
+                        .await;
                         break;
                     }
                     match tokio::time::timeout(chunk_timeout, tx.send(Ok(data.clone()))).await {
@@ -450,7 +462,8 @@ pub(super) fn streaming_response(
                                 &metrics,
                                 StreamAbort::ClientSendTimeout,
                                 &format!("timeout_secs={}", chunk_timeout.as_secs()),
-                            );
+                            )
+                            .await;
                             break;
                         }
                         Ok(Err(_)) => {
@@ -459,7 +472,8 @@ pub(super) fn streaming_response(
                                 &metrics,
                                 StreamAbort::ClientCancelled,
                                 "downstream_closed",
-                            );
+                            )
+                            .await;
                             break;
                         }
                         Ok(Ok(())) => {}

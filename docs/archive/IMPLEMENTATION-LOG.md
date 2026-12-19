@@ -1,5 +1,9 @@
 # Implementation Log
 
+> **Archived, non-normative.** This file is a historical record. It may name
+> files, versions or behavior that no longer exist. The normative documents are
+> `docs/ENVELOPE-V2.md`, `docs/THREAT-MODEL.md` and the code.
+
 ## 0.4.0-dev — Phase 1: Trust model and MCP method authorization
 
 **Date:** 2026-12-15  
