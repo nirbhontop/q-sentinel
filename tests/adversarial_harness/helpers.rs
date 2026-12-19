@@ -461,7 +461,7 @@ pub fn sign_headers(keypair: &EnvelopeKeypair, body: &[u8]) -> Vec<(String, Stri
         "/mcp",
         "",
         "application/json",
-        crypto::unix_now(),
+        crypto::unix_now().unwrap(),
         body,
     )
 }
@@ -477,7 +477,7 @@ pub fn sign_headers_with_nonce(
         "/mcp",
         "",
         "application/json",
-        crypto::unix_now(),
+        crypto::unix_now().unwrap(),
         nonce,
         body,
     )

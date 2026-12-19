@@ -1,6 +1,10 @@
-# q-sentinel 0.3.0 — security findings
+# q-sentinel security findings
 
-Scope: the 0.3.0 hardening pass over the local enforcing proxy, envelope
+Sections F1–F16, P1–P6 and N1–N7 record the 0.3.0 hardening pass. Later
+passes are appended under "0.4.x findings" and update earlier entries in place
+where their status changed.
+
+Scope of the original pass: the 0.3.0 hardening pass over the local enforcing proxy, envelope
 verifier, replay store, audit log, and CLI. This document records what was
 changed, how it was verified, and what remains.
 
@@ -256,11 +260,13 @@ these guarantees. HTTP/2 to the upstream is not implemented.
 `block()` returns `503` when `audit_fail_closed = true` and a write fails, and
 the failure is printed and counted. The policy and code path are in place.
 
-**Why partial:** the harness does not inject a disk write failure into a live
-proxy, because doing so reliably would require fault injection at the
-filesystem layer. The behavior is covered by inspection and unit-level audit
-tests, not by an end-to-end fault test. This is a test-coverage gap, not an
-unimplemented control.
+**Why partial:** since 0.4.2, `test_unwritable_audit_sink_fails_closed`
+points the audit log at `/dev/full` and proves a live proxy answers `503`
+(`audit_fail_closed = true`) or keeps the original rejection and counts the
+failure (`false`), with nothing forwarded. That test runs on Linux only;
+there is no equivalent fault on Windows or macOS. A failed append whose
+rollback also fails now refuses every later write (`AuditError::Unrecoverable`),
+covered by the `broken_log_refuses_further_writes` unit test.
 
 ### P3. Tamper-evident audit log
 
@@ -315,12 +321,11 @@ implementation. Correctness and side-channel behavior of that implementation
 were not independently reviewed here. Evaluate an audited backend before
 production use where the threat model includes local timing observers.
 
-### N2. Dependency audit could not be run
+### N2. Dependency audit (now in CI)
 
-`cargo audit` is not installed in this environment, and `cargo fuzz` is not
-installed either. No vulnerability database scan or coverage-guided fuzzing was
-performed. `cargo tree`/lockfile review is not a substitute. Run both in CI
-before release; the commands are listed in the validation section.
+At 0.3.0 neither `cargo audit` nor `cargo fuzz` was run. Since 0.4.0 the CI
+`Dependency audit` job runs `cargo audit` on every push to `main` and every
+pull request. Coverage-guided fuzzing is still not performed (N3).
 
 ### N3. No coverage-guided fuzzing
 
@@ -402,10 +407,28 @@ The largest residual risks, ordered by practical impact:
 2. The audit chain is only tamper-evident against a full rewrite if an external
    anchor is actually retained (P3).
 3. `ml-dsa` and the transport stack are unaudited dependencies (N1, N7).
-4. No fuzzing or dependency vulnerability scan was performed in this pass
-   (N2, N3).
+4. No coverage-guided fuzzing is performed (N3). `cargo audit` runs in CI
+   (N2).
 5. The incoming listener is plain HTTP; remote deployments rely on an external
    authenticating terminator (N5).
 
 Closed risks are covered by the regression tests named above and re-run on
-every `cargo test --all-features`.
+every `cargo test --all-targets` in CI.
+
+## 0.4.x findings
+
+Each entry names the fix and the test that covers it.
+
+| ID | Severity | Issue | Fix | Test |
+|----|----------|-------|-----|------|
+| F17 | High (CI) | Verify-timing CI step filter matched zero tests after the crypto split and passed silently | `--exact crypto::sig::tests::…` and require `1 passed` (0.4.1) | CI step itself |
+| F18 | Medium | Stream-abort audit write fsynced on the async reactor | `spawn_blocking` in `src/proxy/upstream/stream.rs` (0.4.1) | stream-abort harness tests |
+| F19 | Medium | `is_key_allowed` accepted a malformed fingerprint under an open development allowlist (library API only) | validate before revocation/allowlist, `src/policy/eval.rs` (0.4.1) | `malformed_fingerprint_is_never_allowed` |
+| F20 | Low | Non-ASCII `Connection` header was skipped, so nominated hop-by-hop headers were forwarded | reject `400 malformed_connection`, `src/proxy/framing.rs` (0.4.1) | `test_unreadable_connection_header_rejected` |
+| F21 | Medium | Replay rollover off-by-one: a nonce could be swept at the exact second `now + 2·window` while its timestamp was still fresh, accepting a replay | retain until `now + 2·window + 1`, `src/crypto/replay/mod.rs` (0.4.2) | `nonce_outlives_its_last_fresh_second` (fails without the fix) |
+| F22 | Low | System clock before 1970 silently became timestamp `0` in the proxy, replay store and audit log | `unix_now()` returns `Result`; request `503 clock_unavailable`, audit/replay error (0.4.2) | `clock_before_epoch_is_an_error_not_zero` |
+| F23 | Low | A failed append whose rollback also failed let later audit/WAL appends chain onto an unknown tail | `broken` flag refuses further writes (0.4.2) | `broken_log_refuses_further_writes`, `broken_wal_refuses_new_nonces` |
+| F24 | Low | A body shorter than its `Content-Length` was misreported as `413` oversized | `400 request_framing_rejected reason=incomplete_body` (0.4.2) | `test_truncated_body_is_rejected_as_framing` |
+
+Upgrade note for F21: replay records written by 0.4.1 or earlier carry the old
+expiry, one second shorter. They age out within one window of the upgrade.

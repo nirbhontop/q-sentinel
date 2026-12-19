@@ -90,13 +90,14 @@ src/
               allowlist/revocation/method/path evaluation and override
               detection (eval.rs), error types (error.rs)
   crypto/     ML-DSA-65 keygen/sign/verify (sig.rs), envelope v2 (envelope.rs),
-              fingerprints (keys.rs), bounded replay guard + locked WAL
-              (replay.rs); kem.rs is an empty placeholder
+              fingerprints (keys.rs), bounded replay guard (replay/mod.rs)
+              and its locked WAL file I/O (replay/wal.rs)
   audit.rs    locked hash-chained JSONL writer, anchored chain verifier
   proxy/      axum server and handler (mod.rs), envelope + method checks
               (enforce.rs), framing and hop-by-hop rules (framing.rs),
-              metrics/state (state.rs), upstream pool, TLS group enforcement
-              and streaming limits (upstream.rs)
+              metrics/state (state.rs), request handler (handler.rs);
+              upstream/: target parsing (mod.rs), pool (pool.rs), TLS group
+              enforcement (tls.rs), streaming limits (stream.rs)
   main.rs     keygen / proxy / sign / audit-check / policy CLI
 tests/
   adversarial_harness.rs   entry point; threat-scoped modules live in

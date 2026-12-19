@@ -9,7 +9,7 @@ request is forwarded:
 
 | Layer | What is checked | Where |
 |-------|-----------------|-------|
-| Transport | TLS 1.3 upstream, X25519MLKEM768 group | `src/proxy/upstream.rs` |
+| Transport | TLS 1.3 upstream, X25519MLKEM768 group | `src/proxy/upstream/tls.rs` |
 | Authenticity | ML-DSA-65 envelope v2 signature | `src/proxy/enforce.rs` / `src/crypto/sig.rs` |
 | Identity | Key fingerprint against allowlist / revocation | `src/policy/eval.rs` |
 | Method | JSON-RPC `method` against `allowed_methods` | `src/proxy/enforce.rs` |

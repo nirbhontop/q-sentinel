@@ -19,7 +19,7 @@ async fn test_blocks_unapproved_path_before_verification() {
         "/admin",
         "",
         "application/json",
-        crypto::unix_now(),
+        crypto::unix_now().unwrap(),
         BODY,
     );
     let (status, response) = post_custom(
@@ -58,7 +58,7 @@ async fn test_explicit_path_allowlist_permits_listed_endpoint() {
         "/rpc",
         "",
         "application/json",
-        crypto::unix_now(),
+        crypto::unix_now().unwrap(),
         BODY,
     );
     let (status, response) =

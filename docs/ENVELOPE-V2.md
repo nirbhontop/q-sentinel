@@ -83,20 +83,24 @@ audit event and no upstream connection.
 5. Path ∈ `allowed_paths` → `path_not_allowed`.
 6. Request concurrency permit available → `concurrency_limit`.
 7. `Content-Length` (if present) ≤ `max_body_bytes`, body read ≤ limit →
-   `request_body_rejected`.
+   `request_body_rejected`. A body that ends before its declared length or
+   breaks mid-read → `request_framing_rejected` (`reason=incomplete_body`).
 8. Version header is exactly `2` → `envelope_version_unsupported` or
    `envelope_headers_missing`.
 9. Timestamp, nonce, content type, key and signature headers are each present
    once, within limits, and canonical → `envelope_headers_malformed`.
 10. Key fingerprint not revoked → `revoked_key`; allowed by policy →
     `key_not_allowed`.
-11. Timestamp within `replay_window_secs` of local time →
-    `timestamp_out_of_window`.
+11. Timestamp within `replay_window_secs` of local time, inclusive at both
+    edges → `timestamp_out_of_window`. If the system clock reads before the
+    Unix epoch, freshness cannot be judged → `503 clock_unavailable`.
 12. ML-DSA-65 signature verifies over the canonical message →
     `envelope_signature_invalid`.
 13. Nonce is persisted (fsynced when a WAL is configured), then inserted →
     `nonce_replay`, or `replay_state_error` on persistence failure. Nothing is
-    inserted if persistence fails.
+    inserted if persistence fails. An accepted nonce is retained until
+    `now + 2 * replay_window_secs + 1`: its timestamp may be up to one window
+    ahead of `now`, so it stays fresh through `now + 2 * window` inclusive.
 14. Request is forwarded.
 
 Steps 8–12 happen before any upstream TCP connection is opened. Step 13 is the

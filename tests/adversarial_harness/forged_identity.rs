@@ -91,7 +91,7 @@ async fn test_blocks_path_query_and_content_type_substitution() {
         "/other",
         "",
         "application/json",
-        crypto::unix_now(),
+        crypto::unix_now().unwrap(),
         BODY,
     );
     let (status, response) = post(proxy.addr, &headers, BODY).await;
@@ -105,7 +105,7 @@ async fn test_blocks_path_query_and_content_type_substitution() {
         "/mcp",
         "a=1",
         "application/json",
-        crypto::unix_now(),
+        crypto::unix_now().unwrap(),
         BODY,
     );
     let (status, response) = post_custom(
@@ -127,7 +127,7 @@ async fn test_blocks_path_query_and_content_type_substitution() {
         "/mcp",
         "a=1",
         "application/json",
-        crypto::unix_now(),
+        crypto::unix_now().unwrap(),
         BODY,
     );
     let (status, response) = post_custom(
@@ -148,7 +148,7 @@ async fn test_blocks_path_query_and_content_type_substitution() {
         "/mcp",
         "",
         "application/json",
-        crypto::unix_now(),
+        crypto::unix_now().unwrap(),
         BODY,
     );
     let (status, response) =
@@ -205,7 +205,7 @@ async fn test_blocks_validly_signed_stale_timestamp() {
     let keypair = run_keygen(dir.path());
     let proxy = start_proxy(dir.path(), &upstream, &[]);
 
-    let stale = crypto::unix_now().saturating_sub(1_000);
+    let stale = crypto::unix_now().unwrap().saturating_sub(1_000);
     let headers = sign_request(
         &keypair,
         "POST",

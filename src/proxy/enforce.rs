@@ -19,6 +19,8 @@ pub(super) enum EnvelopeFailure {
     KeyNotAllowed(String),
     InvalidSignature,
     Replay,
+    /// The system clock is unusable, so freshness cannot be judged.
+    ClockUnavailable,
     ReplayState {
         reason: ReplayReason,
         detail: String,
@@ -46,6 +48,10 @@ impl EnvelopeFailure {
                 "algorithm=ml-dsa-65".to_string(),
             ),
             Self::Replay => ("nonce_replay", "duplicate_nonce".to_string()),
+            Self::ClockUnavailable => (
+                "clock_unavailable",
+                "reason=system_clock_before_unix_epoch".to_string(),
+            ),
             Self::ReplayState { reason, detail } => (
                 "replay_state_error",
                 format!(
@@ -69,7 +75,7 @@ impl EnvelopeFailure {
     pub(super) fn status(&self) -> axum::http::StatusCode {
         use axum::http::StatusCode;
         match self {
-            Self::ReplayState { .. } => StatusCode::SERVICE_UNAVAILABLE,
+            Self::ReplayState { .. } | Self::ClockUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::FORBIDDEN,
         }
     }
@@ -79,7 +85,10 @@ impl EnvelopeFailure {
             Self::MissingHeader(_) => metrics.inc_sig(SigReason::MissingHeaders),
             Self::MalformedHeader(_) => metrics.inc_sig(SigReason::MalformedHeaders),
             Self::UnsupportedVersion => metrics.inc_sig(SigReason::UnsupportedVersion),
-            Self::StaleTimestamp { .. } => metrics.inc_sig(SigReason::StaleTimestamp),
+            // Counted with stale timestamps: in both cases freshness failed.
+            Self::StaleTimestamp { .. } | Self::ClockUnavailable => {
+                metrics.inc_sig(SigReason::StaleTimestamp)
+            }
             Self::RevokedKey(_) => metrics.inc_sig(SigReason::RevokedKey),
             Self::KeyNotAllowed(_) => metrics.inc_sig(SigReason::KeyNotAllowed),
             Self::InvalidSignature => metrics.inc_sig(SigReason::InvalidSignature),
@@ -176,7 +185,7 @@ pub(super) async fn verify_envelope(
         return Err(EnvelopeFailure::KeyNotAllowed(fingerprint));
     }
 
-    let now = crypto::unix_now();
+    let now = crypto::unix_now().map_err(|_| EnvelopeFailure::ClockUnavailable)?;
     if !state.guard.timestamp_is_fresh(timestamp, now) {
         return Err(EnvelopeFailure::StaleTimestamp {
             skew_secs: now.abs_diff(timestamp),

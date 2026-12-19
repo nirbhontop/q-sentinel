@@ -149,3 +149,35 @@ async fn test_audit_check_requires_matching_anchor() {
         "unexpected anchor failure: {stderr}"
     );
 }
+
+// Runtime audit-sink failure. The audit path is a symlink to /dev/full, so the
+// proxy opens it fine and every append then fails with ENOSPC. Linux only:
+// /dev/full has no Windows or macOS equivalent. CI runs on Linux.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_unwritable_audit_sink_fails_closed() {
+    // Default policy: audit_fail_closed = true -> 503, nothing forwarded.
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    std::os::unix::fs::symlink("/dev/full", dir.path().join("audit.jsonl")).unwrap();
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+    let (status, body) = post(proxy.addr, &[], BODY).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(body.contains("q_sentinel_audit_failure"), "{body}");
+    let metrics = get_metrics(proxy.addr).await;
+    assert_eq!(metric(&metrics, "qsentinel_audit_failures_total"), 1);
+    assert!(upstream.received().is_empty());
+    drop(proxy);
+
+    // audit_fail_closed = false -> the original rejection still applies (the
+    // request is not let through) and the failure is counted, not hidden.
+    let dir = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/dev/full", dir.path().join("audit.jsonl")).unwrap();
+    let proxy = start_proxy_with(dir.path(), &upstream, &[], "audit_fail_closed = false\n");
+    let (status, body) = post(proxy.addr, &[], BODY).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("envelope_headers_missing"), "{body}");
+    let metrics = get_metrics(proxy.addr).await;
+    assert_eq!(metric(&metrics, "qsentinel_audit_failures_total"), 1);
+    assert!(upstream.received().is_empty());
+}
