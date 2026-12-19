@@ -226,6 +226,14 @@ on stderr and `qsentinel_audit_failures_total`. With `audit_fail_closed = true`
 
 - `stale_timestamp`: client clock drift exceeds `replay_window_secs`.
 - `nonce_replay`: re-sign with a fresh nonce; do not reuse a signed envelope.
+- `503` with `clock_unavailable`: the proxy host clock reads before 1970.
+  Fix the host clock; counted under `stale_timestamp`.
+- `400 request_framing_rejected` with `reason=incomplete_body`: the client
+  sent fewer bytes than its `Content-Length`, or the connection broke mid-body.
+  `reason=malformed_connection`: a `Connection` header that is not plain ASCII.
+- `503 q_sentinel_audit_failure`: the audit log cannot be written (disk full,
+  permissions, or an earlier append that could not be rolled back). Fix the
+  disk and restart; the log refuses writes until then.
 - `envelope_version_unsupported`: the client is still sending v1. Upgrade it;
   v1 is rejected outright, not downgraded.
 - `envelope_headers_malformed` with an uppercase nonce: only lowercase hex is

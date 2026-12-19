@@ -17,12 +17,11 @@ src/policy/mod.rs      Policy struct, defaults, load/parse, accessors, tests
 src/policy/validate.rs load-time validation and normalization
 src/policy/eval.rs     revocation/allowlist precedence, path/method checks, overrides
 src/policy/error.rs    PolicyError
-src/crypto/mod.rs      constants, CryptoError, EnvelopeContext, generate_nonce, unix_now
+src/crypto/mod.rs      constants, CryptoError, EnvelopeContext, generate_nonce, unix_now (fallible)
 src/crypto/envelope.rs envelope v2 canonical message builder
 src/crypto/keys.rs     body_digest, fingerprint helpers
-src/crypto/replay.rs   ReplayGuard — nonce WAL, TTL eviction, group-commit fsync
+src/crypto/replay/     ReplayGuard (mod.rs) and WAL file helpers (wal.rs)
 src/crypto/sig.rs      EnvelopeKeypair, verify_signature (ML-DSA-65)
-src/crypto/kem.rs      empty placeholder (TLS group checks live in src/proxy/upstream.rs)
 src/audit.rs           locked SHA3-256 hash-chained JSONL audit log
 src/proxy/             axum server, upstream pool, TLS group enforcement, streaming
 src/main.rs            CLI: keygen, proxy, sign, audit-check

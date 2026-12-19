@@ -28,7 +28,6 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -51,6 +50,10 @@ pub enum AuditError {
     Locked,
     #[error("audit log lock is poisoned")]
     Poisoned,
+    #[error("system clock is before the Unix epoch; refusing to write an audit entry")]
+    Clock,
+    #[error("audit log could not roll back a failed append; refusing further writes")]
+    Unrecoverable,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +80,9 @@ struct AuditState {
     len: u64,
     /// Appends written so far; used for group-commit fsync.
     write_gen: u64,
+    /// Set when a failed append could not be truncated back. The file tail is
+    /// then unknown, so every later write is refused (fail closed).
+    broken: bool,
 }
 
 /// Append-only, hash-chained log guarded by a mutex and an exclusive file lock.
@@ -132,6 +138,7 @@ impl AuditLog {
                 seq,
                 len,
                 write_gen: 0,
+                broken: false,
             }),
             synced_gen: Mutex::new(0),
             _lock: lock,
@@ -146,11 +153,14 @@ impl AuditLog {
     /// blocked request survives an immediate process kill or power loss.
     pub fn record(&self, event: &str, detail: &str) -> Result<(), AuditError> {
         let mut state = self.state.lock().map_err(|_| AuditError::Poisoned)?;
+        if state.broken {
+            return Err(AuditError::Unrecoverable);
+        }
         // Compute the next sequence locally. A failed append must not advance
         // the in-memory sequence, or the next successful line would leave a gap
         // and verification would reject this process's own log at restart.
         let next_seq = state.seq.checked_add(1).ok_or(AuditError::Overflow)?;
-        let ts_unix = unix_now();
+        let ts_unix = crate::crypto::unix_now().map_err(|_| AuditError::Clock)?;
         let hash = compute_hash(&state.prev, next_seq, ts_unix, event, detail);
 
         let entry = AuditEntry {
@@ -174,7 +184,9 @@ impl AuditLog {
             .write_all(line.as_bytes())
             .and_then(|()| state.file.flush());
         if let Err(error) = write_result {
-            let _ = state.file.set_len(start);
+            if state.file.set_len(start).is_err() {
+                state.broken = true;
+            }
             return Err(error.into());
         }
         // The line is written and the chain advances under the lock so order
@@ -330,16 +342,25 @@ fn compute_hash(prev: &[u8; 32], seq: u64, ts_unix: u64, event: &str, detail: &s
     hasher.finalize().into()
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A failed append whose rollback also failed leaves an unknown tail; the
+    // log must refuse every later write instead of chaining onto it.
+    #[test]
+    fn broken_log_refuses_further_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let log = AuditLog::open(&path).unwrap();
+        log.record("a", "1").unwrap();
+        log.state.lock().unwrap().broken = true;
+        assert!(matches!(
+            log.record("b", "2"),
+            Err(AuditError::Unrecoverable)
+        ));
+        assert_eq!(verify_chain(&path).unwrap().entries, 1);
+    }
 
     #[test]
     fn chain_grows_and_verifies() {

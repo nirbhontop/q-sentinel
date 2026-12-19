@@ -169,3 +169,35 @@ async fn test_unreadable_connection_header_rejected() {
     wait_for_audit_detail(&proxy.audit_path, "reason=malformed_connection").await;
     assert!(upstream.received().is_empty());
 }
+
+// A body shorter than its Content-Length (client half-closes early) is
+// rejected as bad framing, not misreported as an oversized body, and is
+// never forwarded.
+#[tokio::test]
+async fn test_truncated_body_is_rejected_as_framing() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+
+    let mut stream = tokio::net::TcpStream::connect(proxy.addr).await.unwrap();
+    stream
+        .write_all(
+            b"POST /mcp HTTP/1.1\r\nhost: proxy\r\ncontent-length: 100\r\n\
+              content-type: application/json\r\nconnection: close\r\n\r\n{\"jsonrpc\"",
+        )
+        .await
+        .unwrap();
+    stream.shutdown().await.unwrap();
+    let mut response = Vec::new();
+    let _ = stream.read_to_end(&mut response).await;
+    let response = String::from_utf8_lossy(&response);
+    assert!(
+        response.starts_with("HTTP/1.1 400"),
+        "truncated body was not rejected as framing: {response}"
+    );
+    wait_for_audit_detail(&proxy.audit_path, "reason=incomplete_body").await;
+    assert!(!audit_text(&proxy.audit_path).contains("reason=stream_limit"));
+    assert!(upstream.received().is_empty());
+}

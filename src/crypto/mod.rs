@@ -23,7 +23,6 @@
 //! revocation side checks use constant-time comparison.
 
 pub mod envelope;
-pub mod kem;
 pub mod keys;
 pub mod replay;
 pub mod sig;
@@ -78,6 +77,8 @@ pub enum CryptoError {
     InvalidSignature,
     #[error("malformed envelope field: {0}")]
     MalformedField(&'static str),
+    #[error("system clock is before the Unix epoch")]
+    ClockBeforeEpoch,
 }
 
 /// One canonical request. `path` and `query` are the exact components of the
@@ -101,10 +102,33 @@ pub fn generate_nonce() -> [u8; NONCE_LEN] {
     nonce
 }
 
-/// Current Unix time in seconds.
-pub fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+/// Seconds since the Unix epoch for `time`. A time before the epoch is an
+/// error, never silently `0`: every timestamp, replay expiry and audit entry
+/// depends on it.
+pub fn unix_secs(time: SystemTime) -> Result<u64, CryptoError> {
+    time.duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
-        .unwrap_or(0)
+        .map_err(|_| CryptoError::ClockBeforeEpoch)
+}
+
+/// Current Unix time in seconds. Fails if the system clock is before 1970.
+pub fn unix_now() -> Result<u64, CryptoError> {
+    unix_secs(SystemTime::now())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn clock_before_epoch_is_an_error_not_zero() {
+        assert_eq!(unix_secs(UNIX_EPOCH), Ok(0));
+        assert_eq!(unix_secs(UNIX_EPOCH + Duration::from_secs(5)), Ok(5));
+        assert_eq!(
+            unix_secs(UNIX_EPOCH - Duration::from_secs(1)),
+            Err(CryptoError::ClockBeforeEpoch)
+        );
+        assert!(unix_now().is_ok());
+    }
 }

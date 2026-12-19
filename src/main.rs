@@ -346,7 +346,7 @@ fn sign(
     seed_hex.zeroize();
 
     let body = std::fs::read(file)?;
-    let timestamp = crypto::unix_now();
+    let timestamp = crypto::unix_now()?;
     let nonce_hex = hex::encode(crypto::generate_nonce());
     let context = EnvelopeContext {
         method,

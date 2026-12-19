@@ -152,7 +152,10 @@ cache that refuses rather than evicts.
 
 - The host, operator account, and policy/key files are not already compromised.
 - The system clock is roughly correct; a large skew rejects requests rather than
-  accepting them.
+  accepting them. A clock before the Unix epoch is an error everywhere (request
+  `503 clock_unavailable`, audit write refused, replay state fails to load),
+  never a silent `0`. A clock that jumps backwards inside the epoch is not
+  detected; nonces are still remembered for their full retention.
 - The upstream server is reachable and speaks HTTPS with a certificate the
   configured roots trust.
 - `ml-dsa` implements FIPS 204 correctly and verification is safe against the
@@ -160,6 +163,35 @@ cache that refuses rather than evicts.
 - The client signs the method, path, query, and content type it actually sends.
 - An external anchor, if used, is stored where the audit-log attacker cannot
   modify it.
+
+## 6a. Primitive responsibilities
+
+Each primitive comes from one crate and is used for one job. Nothing here is
+implemented in this crate itself.
+
+| Job | Primitive | Crate | Code |
+|-----|-----------|-------|------|
+| Request signature | ML-DSA-65 (FIPS 204), detached, empty context string | `ml-dsa` 0.1 | `src/crypto/sig.rs` |
+| Signed-message framing | domain tag `q-sentinel-envelope-v2\n` + u32 length-prefixed fields | this crate | `src/crypto/envelope.rs` |
+| Body digest, key fingerprint, audit chain, policy digest | SHA3-256 | `sha3` 0.10 | `src/crypto/keys.rs`, `src/audit.rs`, `src/policy/mod.rs` |
+| Fingerprint and audit-hash comparison | constant-time equality | `subtle` 2 | `src/policy/eval.rs`, `src/audit.rs` |
+| Nonce generation | OS CSPRNG | `rand` 0.8 (`OsRng`) | `src/crypto/mod.rs` |
+| Upstream transport | TLS 1.3 only, hybrid `X25519MLKEM768` key exchange | `rustls` 0.23 with the `aws-lc-rs` provider | `src/proxy/upstream/tls.rs` |
+| Seed wiping | best-effort zeroization | `zeroize` 1 | `src/crypto/sig.rs`, `src/main.rs` |
+
+The negotiated TLS group is checked after the handshake and before any HTTP
+byte is written. ML-KEM is used **only** inside that TLS handshake.
+
+Non-goals for the crypto layer:
+
+- No application-layer encryption or KEM. The empty `src/crypto/kem.rs`
+  placeholder was removed in 0.4.2; there is no ML-KEM code in this crate.
+- No key storage, rotation service, keystore or HSM. The seed is a hex file
+  protected by file permissions only. Rotation means generating a new key,
+  allowlisting its fingerprint and revoking the old one.
+- No signing of responses. Upstream responses are authenticated by TLS only.
+- No independent audit of `ml-dsa` or `aws-lc-rs` has been performed for this
+  project.
 
 ## 7. Non-Goals (Out of scope)
 
