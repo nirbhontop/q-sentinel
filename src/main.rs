@@ -1,5 +1,7 @@
 //! Command-line interface for q-sentinel.
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};

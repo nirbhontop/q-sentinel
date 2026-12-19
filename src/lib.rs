@@ -8,6 +8,8 @@
 //! * [`audit`] writes and verifies the hash-chained JSONL audit log.
 //! * [`proxy`] runs the HTTP server that enforces policy on every request.
 
+#![forbid(unsafe_code)]
+
 pub mod audit;
 mod bounded_io;
 pub mod crypto;

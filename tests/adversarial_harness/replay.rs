@@ -142,6 +142,8 @@ async fn test_nonce_case_and_cache_exhaustion() {
         response.contains("replay_state_error"),
         "exhaustion was mislabeled: {response}"
     );
+    // Only the first request may have reached the upstream.
+    assert_eq!(upstream.received().len(), 1);
 
     let metrics = get_metrics(proxy.addr).await;
     assert_eq!(
@@ -248,4 +250,32 @@ async fn test_torn_replay_wal_across_restart() {
     expect_startup_refused(dir.path(), &upstream, "not a torn append");
     assert_eq!(std::fs::read(&state_path).unwrap(), wal);
     assert_eq!(upstream.received().len(), 1);
+}
+
+/// Ordering check: by the time the client sees `200`, the accepted nonce is
+/// already in the replay WAL on disk. This proves the record is written
+/// before the response, not that it was fsynced (page cache is not tested);
+/// fsync durability under power loss stays UNVERIFIED.
+#[tokio::test]
+async fn test_nonce_is_in_wal_before_response() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let state_path = dir.path().join("replay.jsonl");
+    let extra = format!(
+        "replay_state_path = \"{}\"\n",
+        state_path.to_string_lossy().replace('\\', "/")
+    );
+    let proxy = start_proxy_with(dir.path(), &upstream, &[], &extra);
+    for _ in 0..5 {
+        let nonce = hex::encode(crypto::generate_nonce());
+        let headers = sign_headers_with_nonce(&keypair, BODY, &nonce);
+        let (status, body) = post(proxy.addr, &headers, BODY).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let wal = std::fs::read_to_string(&state_path).unwrap();
+        assert!(
+            wal.contains(&format!("\"{nonce}\"")),
+            "nonce {nonce} acknowledged but not in WAL:\n{wal}"
+        );
+    }
 }

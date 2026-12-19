@@ -100,6 +100,9 @@ only while the log shows the named test passing.
 | `X25519MLKEM768` required; classical only by explicit opt-in | [`src/proxy/upstream/tls.rs`](src/proxy/upstream/tls.rs) | [`downgrade.rs`](tests/adversarial_harness/downgrade.rs) |
 | No retry after a failed send; stream limits including slow client | [`src/proxy/handler.rs`](src/proxy/handler.rs), [`src/proxy/upstream/stream.rs`](src/proxy/upstream/stream.rs) | [`transport.rs`](tests/adversarial_harness/transport.rs) |
 | Rejections are audited; audit write failure answers 503; corrupt or oversized logs refuse startup | [`src/audit.rs`](src/audit.rs), [`src/bounded_io.rs`](src/bounded_io.rs) | [`audit_fail_closed.rs`](tests/adversarial_harness/audit_fail_closed.rs) |
+| `/healthz` and `/metrics` are 404 to a non-loopback peer unless `allow_remote_health_metrics` | [`src/proxy/mod.rs`](src/proxy/mod.rs) `peer_is_privileged` | `transport::test_health_and_metrics_hidden_from_non_loopback_peer` ([`transport.rs`](tests/adversarial_harness/transport.rs)) |
+| Non-canonical timestamp spellings are rejected | [`src/proxy/enforce.rs`](src/proxy/enforce.rs) `verify_envelope` | `forged_identity::test_blocks_noncanonical_timestamp_spelling` ([`forged_identity.rs`](tests/adversarial_harness/forged_identity.rs)) |
+| No `unsafe` code | `#![forbid(unsafe_code)]` in [`src/lib.rs`](src/lib.rs), [`src/main.rs`](src/main.rs) | the compiler |
 | A clock before 1970 is an error | [`src/crypto/mod.rs`](src/crypto/mod.rs) `unix_secs` | `crypto::tests::clock_before_epoch_is_an_error_not_zero` ([`src/crypto/mod.rs`](src/crypto/mod.rs), `#[cfg(test)] mod tests`) |
 
 ### UNVERIFIED
@@ -110,15 +113,17 @@ No test in this repository proves these. Do not present them as guarantees.
   and `rustls`. Nobody has reviewed them independently for this project.
 - **UNVERIFIED:** constant-time behavior of fingerprint and audit-hash
   comparison. The code uses `subtle::ConstantTimeEq`, but no timing test exists.
-- **UNVERIFIED:** a crash between the WAL fsync and forwarding. The ordering is
-  guaranteed only by call order; there is no crash-injection test.
+- **UNVERIFIED:** fsync durability of the replay WAL and audit log. Skipping
+  either `sync_data` call fails no test (mutations M14, M15). Only the weaker
+  property is tested: the nonce is in the WAL file before the `200` is sent
+  (`replay::test_nonce_is_in_wal_before_response`).
 - **UNVERIFIED:** that no upstream *TCP connection* opens before checks pass.
   The tests observe HTTP requests only.
 - **UNVERIFIED on Windows and macOS:** a runtime audit-sink failure answering
   503. `test_unwritable_audit_sink_fails_closed` needs `/dev/full` and runs on
   Linux only, and a log from Windows will not include it.
-- **UNVERIFIED:** `/healthz` and `/metrics` returning 404 to non-loopback peers.
-  No test drives a remote peer.
-- **UNVERIFIED:** `keygen` file permissions (`0600`). No permission test.
+- **UNVERIFIED on Windows:** `keygen` file protection. On Unix,
+  `test_keygen_file_modes_and_no_overwrite` checks modes `0600`/`0644`; no
+  test checks Windows ACLs.
 - **UNVERIFIED:** robustness against fuzzed input. No fuzzing is done.
 - **Not enforced:** detection of a clock that jumps backwards after 1970.

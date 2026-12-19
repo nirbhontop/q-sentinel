@@ -394,3 +394,77 @@ async fn test_blocks_other_ml_dsa_parameter_set_sizes() {
     }
     assert!(upstream.received().is_empty());
 }
+
+/// Non-canonical timestamp spellings (leading zero, leading `+`) parse to the
+/// same integer, so the signature still verifies over the canonical value.
+/// They must be rejected as malformed anyway: one request, one spelling.
+/// Without the check in `verify_envelope`, these would be accepted (M02).
+#[tokio::test]
+async fn test_blocks_noncanonical_timestamp_spelling() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+    let keypair = run_keygen(dir.path());
+    let proxy = start_proxy(dir.path(), &upstream, &[]);
+    let now = crypto::unix_now().unwrap();
+
+    // Surrounding whitespace is not tested: HTTP strips it from field values
+    // (RFC 9110 5.5) before the proxy sees them, so it never arrives.
+    for spelling in [format!("0{now}"), format!("+{now}"), format!("00{now}")] {
+        let headers: Vec<(String, String)> =
+            sign_request(&keypair, "POST", "/mcp", "", "application/json", now, BODY)
+                .into_iter()
+                .map(|(name, value)| {
+                    if name.eq_ignore_ascii_case("x-qsentinel-timestamp") {
+                        (name, spelling.clone())
+                    } else {
+                        (name, value)
+                    }
+                })
+                .collect();
+        let (status, body) = post(proxy.addr, &headers, BODY).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "spelling {spelling:?}: {body}"
+        );
+        assert!(body.contains("envelope_headers_malformed"), "{body}");
+    }
+    // Positive control: the canonical spelling of the same request passes.
+    let headers = sign_request(&keypair, "POST", "/mcp", "", "application/json", now, BODY);
+    let (status, body) = post(proxy.addr, &headers, BODY).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(upstream.received().len(), 1);
+}
+
+/// `keygen` creates the seed file 0600 and the public key 0644, and refuses
+/// to overwrite an existing pair. Unix only: Windows has no mode bits, and
+/// its ACLs are not checked by any test.
+#[cfg(unix)]
+#[test]
+fn test_keygen_file_modes_and_no_overwrite() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    run_keygen(dir.path());
+    let keys = dir.path().join("keys");
+    let mode = |name: &str| {
+        std::fs::metadata(keys.join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    assert_eq!(mode("agent.priv"), 0o600, "seed file mode");
+    assert_eq!(mode("agent.pub"), 0o644, "public key mode");
+
+    let before = std::fs::read(keys.join("agent.priv")).unwrap();
+    let status = std::process::Command::new(BIN)
+        .arg("keygen")
+        .arg("--out-dir")
+        .arg(&keys)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "keygen overwrote an existing pair");
+    assert_eq!(std::fs::read(keys.join("agent.priv")).unwrap(), before);
+}

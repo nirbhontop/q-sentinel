@@ -43,6 +43,9 @@ Severities for F1–F16 and P/N were assigned when this ledger was consolidated
 | F28 | Low | Fixed | Replay WAL startup read the whole file into memory to check its last byte, and silently truncated an unterminated tail of any length | `crypto/replay/wal.rs::drop_incomplete_trailing_record` reads at most one record; a longer fragment is refused / `replay::test_torn_replay_wal_across_restart` (fails on the old code), `replay::tests::overlong_unterminated_tail_fails_closed_without_truncating`, `lone_torn_record_truncates_to_empty` |
 | F29 | Low | Fixed | Metrics indexed label arrays by enum discriminant with no check, so a variant added without a label would panic on the request path | `proxy/state.rs` compile-time `const _: () = assert!(…)` / build itself |
 | F30 | Test | Fixed | No test for the `client_send_timeout` stream abort claimed in README | / `transport::test_slow_client_send_timeout_aborts_and_audits` |
+| F32 | Test | Fixed | Mutation testing: removing the canonical-timestamp check failed no test | / `forged_identity::test_blocks_noncanonical_timestamp_spelling` (fails with the check removed) |
+| F33 | Test | Fixed | No test for `/healthz`/`/metrics` gating from a non-loopback peer, or for `keygen` file modes | / `transport::test_health_and_metrics_hidden_from_non_loopback_peer` (fails with gating removed), `forged_identity::test_keygen_file_modes_and_no_overwrite` (Unix) |
+| F34 | Low | Fixed | No compiler guard kept `src/` free of `unsafe` | `#![forbid(unsafe_code)]` in `lib.rs`, `main.rs` / compiler |
 | F31 | Test | Fixed | No live test for keys or signatures sized for other ML-DSA parameter sets, or for a 0-byte body | / `forged_identity::test_blocks_other_ml_dsa_parameter_set_sizes`, `framing_bounds::test_zero_byte_body_is_rejected` |
 | F27 | Test | Fixed | Downgrade test had no positive control, so a broken classical TLS path would also pass it | / `downgrade::test_classical_upstream_needs_explicit_policy_opt_in` |
 

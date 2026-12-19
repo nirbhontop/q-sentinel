@@ -681,3 +681,61 @@ async fn test_slow_client_send_timeout_aborts_and_audits() {
     );
     verify_chain(&proxy.audit_path).unwrap();
 }
+
+/// A non-loopback address of this host, found without sending a packet
+/// (connecting a UDP socket only selects a route).
+fn local_non_loopback_ip() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("192.0.2.1:9").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// `/healthz` and `/metrics` answer 404 to a peer that is not loopback, and
+/// 200 to loopback on the same listener. With
+/// `allow_remote_health_metrics = true` the remote peer gets 200. On CI a
+/// missing non-loopback address is a failure, not a skip.
+#[tokio::test]
+async fn test_health_and_metrics_hidden_from_non_loopback_peer() {
+    let Some(ip) = local_non_loopback_ip() else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "no non-loopback address on CI"
+        );
+        eprintln!("SKIPPED: no non-loopback address on this host");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = start_upstream(dir.path(), true).await;
+
+    for (allow, remote_status) in [(false, StatusCode::NOT_FOUND), (true, StatusCode::OK)] {
+        let sub = dir.path().join(format!("allow-{allow}"));
+        let extra = if allow {
+            "allow_remote_health_metrics = true\n"
+        } else {
+            ""
+        };
+        let proxy = start_proxy_full(
+            &sub,
+            &upstream,
+            &[],
+            extra,
+            &upstream.ca_pem,
+            "0.0.0.0:0",
+            &["--allow-remote-listen"],
+        );
+        let port = proxy.addr.port();
+        let remote = std::net::SocketAddr::new(ip, port);
+        let loopback = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        for path in ["/healthz", "/metrics"] {
+            let (status, body) = get(remote, path).await;
+            assert_eq!(
+                status, remote_status,
+                "{path} from {ip} (allow={allow}): {body}"
+            );
+            let (status, body) = get(loopback, path).await;
+            assert_eq!(status, StatusCode::OK, "{path} from loopback: {body}");
+        }
+    }
+    assert!(upstream.received().is_empty());
+}

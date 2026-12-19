@@ -343,6 +343,20 @@ pub fn start_proxy_with_ca(
     extra: &str,
     ca_pem: &Path,
 ) -> ProxyGuard {
+    start_proxy_full(dir, upstream, revoked, extra, ca_pem, "127.0.0.1:0", &[])
+}
+
+/// Like `start_proxy_with_ca`, with an explicit `--listen` address and extra
+/// CLI arguments (for example `--allow-remote-listen`).
+pub fn start_proxy_full(
+    dir: &Path,
+    upstream: &MockUpstream,
+    revoked: &[String],
+    extra: &str,
+    ca_pem: &Path,
+    listen: &str,
+    extra_args: &[&str],
+) -> ProxyGuard {
     std::fs::create_dir_all(dir).unwrap();
     let policy_path = dir.join("policy.toml");
     std::fs::write(&policy_path, policy_toml(ca_pem, revoked, extra)).unwrap();
@@ -353,7 +367,8 @@ pub fn start_proxy_with_ca(
         .arg("--policy")
         .arg(&policy_path)
         .arg("--listen")
-        .arg("127.0.0.1:0")
+        .arg(listen)
+        .args(extra_args)
         .arg("--upstream")
         .arg(format!("https://127.0.0.1:{}", upstream.addr.port()))
         .arg("--audit-log")
