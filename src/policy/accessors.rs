@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use super::{DeploymentMode, Policy};
+use super::{DeploymentMode, Identity, Policy};
 
 impl Policy {
     pub fn schema_version(&self) -> u32 {
@@ -103,6 +103,15 @@ impl Policy {
 
     pub fn allowed_methods(&self) -> &[String] {
         &self.allowed_methods
+    }
+
+    /// Global tool allowlist; `None` when not configured.
+    pub fn allowed_tools(&self) -> Option<&[String]> {
+        self.allowed_tools.as_deref()
+    }
+
+    pub fn identities(&self) -> &[Identity] {
+        &self.identities
     }
 
     /// True when `method` is in the configured `allowed_methods` list.

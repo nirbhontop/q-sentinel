@@ -7,20 +7,28 @@
 //!
 //! ## Deployment modes
 //!
-//! `deployment_mode = "development"` (default) preserves the original open-
-//! allowlist behavior: an empty `allowed_key_sha3` accepts any non-revoked key.
+//! `deployment_mode = "secure"` is the default. A policy that omits the key
+//! gets it, and the loader then requires all of:
 //!
-//! `deployment_mode = "secure"` requires an explicit, non-empty
-//! `allowed_key_sha3` list. An empty allowlist in this mode is a startup error,
-//! not a silent "trust everyone." Use this mode in any deployment beyond local
-//! development.
+//! * `require_ml_dsa = true`;
+//! * at least one trusted key, from `allowed_key_sha3` or an `[[identity]]`;
+//! * `replay_state_path`, so replay protection survives a restart;
+//! * `allow_classical_fallback = false` and `audit_fail_closed = true`.
 //!
-//! ## MCP method authorization
+//! Any of these missing is a startup error. `tools/call` is denied unless the
+//! caller's identity (or the global `allowed_tools`) names the tool.
 //!
-//! `allowed_methods` lists the JSON-RPC method names the proxy will forward.
-//! Requests whose `method` field is not in this list are rejected before
-//! forwarding, even when signature verification passes. The default covers the
-//! standard MCP methods; operators can restrict this further.
+//! `deployment_mode = "development"` must be written explicitly. It allows an
+//! open allowlist (any non-revoked key), in-memory replay state, and any tool
+//! name when no tool list is configured. It is for local testing only.
+//!
+//! ## Authorization
+//!
+//! `allowed_methods` is the global ceiling of JSON-RPC methods. Each
+//! `[[identity]]` binds one key fingerprint to a name and may narrow the
+//! methods (`allowed_methods`, which must be a subset of the global list) and
+//! the tools (`allowed_tools`) that key may call. A key listed only in
+//! `allowed_key_sha3` uses the global lists.
 
 mod accessors;
 mod defaults;
@@ -40,17 +48,68 @@ use sha3::{Digest, Sha3_256};
 /// Only schema version 1 is understood. Unknown versions fail closed.
 pub const POLICY_SCHEMA_VERSION: u32 = 1;
 
-/// Deployment mode controls the trust posture for key allowlisting.
+/// Deployment mode controls the trust posture. See the module docs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum DeploymentMode {
-    /// An empty `allowed_key_sha3` accepts any non-revoked key. For local
-    /// development only. This is the default to preserve backward compatibility.
-    #[default]
+    /// Open allowlist, optional persistence, permissive tools. Must be chosen
+    /// explicitly; for local testing only.
     Development,
-    /// An empty `allowed_key_sha3` is a startup error; every key must be
-    /// explicitly registered. Required for any non-local deployment.
+    /// The default. Signatures, an explicit trusted key set, persistent
+    /// replay state, PQ-only TLS and fail-closed audit are all mandatory.
+    #[default]
     Secure,
+}
+
+/// Longest accepted identity name.
+pub const MAX_IDENTITY_NAME: usize = 64;
+
+/// Longest accepted method or tool name in a policy list.
+pub const MAX_NAME_LEN: usize = 128;
+
+/// One trusted key and what it may do. Lists here can only narrow the global
+/// policy, never widen it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Identity {
+    /// Label written to the audit log on a denial.
+    name: String,
+    /// SHA3-256 fingerprint of the ML-DSA-65 public key, lowercase hex.
+    key_sha3: String,
+    /// Methods this key may call; must be a subset of the global
+    /// `allowed_methods`. Omitted: the global list.
+    #[serde(default)]
+    allowed_methods: Option<Vec<String>>,
+    /// Tools this key may call via `tools/call`. Omitted: the global
+    /// `allowed_tools`.
+    #[serde(default)]
+    allowed_tools: Option<Vec<String>>,
+}
+
+/// Why a request was not authorized. `detail()` is the audit text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthzDenial {
+    Method {
+        method: String,
+        identity: Option<String>,
+    },
+    Tool {
+        tool: String,
+        identity: Option<String>,
+    },
+}
+
+impl AuthzDenial {
+    pub fn detail(&self) -> String {
+        let (field, value, identity) = match self {
+            Self::Method { method, identity } => ("method", method, identity),
+            Self::Tool { tool, identity } => ("tool", tool, identity),
+        };
+        match identity {
+            Some(name) => format!("{field}={value} identity={name}"),
+            None => format!("{field}={value}"),
+        }
+    }
 }
 
 /// Standard MCP JSON-RPC methods allowed by default.
@@ -116,6 +175,14 @@ pub struct Policy {
     /// Default: all standard MCP methods. An empty list rejects everything.
     #[serde(default = "defaults::default_allowed_methods")]
     allowed_methods: Vec<String>,
+    /// Tools any trusted key may call via `tools/call`, unless its identity
+    /// sets its own list. Omitted: no tools in secure mode, any tool in
+    /// development mode.
+    #[serde(default)]
+    allowed_tools: Option<Vec<String>>,
+    /// Per-key authorization, written as `[[identity]]` tables.
+    #[serde(default, rename = "identity")]
+    identities: Vec<Identity>,
     /// Hard ceiling on in-memory nonce records.
     #[serde(default = "defaults::default_max_replay_entries")]
     max_replay_entries: usize,
@@ -178,6 +245,24 @@ pub struct Policy {
     allowed_methods_set: HashSet<String>,
 }
 
+impl Identity {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn key_sha3(&self) -> &str {
+        &self.key_sha3
+    }
+
+    pub fn allowed_methods(&self) -> Option<&[String]> {
+        self.allowed_methods.as_deref()
+    }
+
+    pub fn allowed_tools(&self) -> Option<&[String]> {
+        self.allowed_tools.as_deref()
+    }
+}
+
 impl Policy {
     /// Read, parse, and validate a policy file. This is the only constructor
     /// used by the binary; it runs once before the listener is bound.
@@ -188,7 +273,11 @@ impl Policy {
             source,
         })?;
         let text = String::from_utf8(raw)?;
-        Self::parse(&text)
+        let policy = Self::parse(&text)?;
+        if policy.is_secure_mode() {
+            check_not_writable_by_others(path)?;
+        }
+        Ok(policy)
     }
 
     /// Parse a policy from TOML text. Used by `load` and by tests.
@@ -198,6 +287,34 @@ impl Policy {
         policy.validate()?;
         Ok(policy)
     }
+}
+
+/// In secure mode the policy is the trust root: anyone who can write it can
+/// grant themselves keys and tools. On Unix, a file writable by its group or
+/// by other users is refused, as sshd does for its own configuration.
+/// Windows ACLs are not inspected.
+#[cfg(unix)]
+fn check_not_writable_by_others(path: &Path) -> Result<(), PolicyError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let metadata = std::fs::metadata(path).map_err(|source| PolicyError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mode = metadata.permissions().mode();
+    if mode & 0o022 != 0 {
+        return Err(PolicyError::Invalid(format!(
+            "secure mode refuses policy file {} with mode {:o}: it is writable by group or \
+             other users; run chmod go-w on it",
+            path.display(),
+            mode & 0o777
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_not_writable_by_others(_path: &Path) -> Result<(), PolicyError> {
+    Ok(())
 }
 
 #[cfg(test)]

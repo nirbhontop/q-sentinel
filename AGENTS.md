@@ -40,6 +40,15 @@ Each invariant has a test. Changing one means changing that test on purpose.
 - **No retry** after a failed upstream send (`502 send_ambiguous`).
 - **Immutable policy.** No header, JSON-RPC field or upstream response changes
   it. Unknown keys are rejected. Revocation beats the allowlist.
+- **Secure by default.** An omitted `deployment_mode` is secure mode, which
+  refuses to start without signatures, a trusted key, `replay_state_path`,
+  PQ-only TLS and fail-closed audit (`secure_mode_refuses_every_weakening`).
+- **Default-deny authorization.** An identity can only narrow the global
+  method list; `tools/call` is denied in secure mode unless the tool is listed
+  (`tools_are_default_deny_in_secure_mode`).
+- **One parse.** Authorization uses `jsonrpc::parse_request`, which rejects
+  duplicate keys at any depth; the forwarded bytes are the parsed bytes
+  (`test_duplicate_key_smuggling_is_blocked`).
 - **PQ TLS.** New upstream connections must negotiate `X25519MLKEM768` unless
   `allow_classical_fallback = true`.
 - **Reactor hygiene.** WAL and audit fsync run under `spawn_blocking`.

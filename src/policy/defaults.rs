@@ -56,7 +56,7 @@ pub(super) fn default_true() -> bool {
 }
 
 pub(super) fn default_deployment_mode() -> DeploymentMode {
-    DeploymentMode::Development
+    DeploymentMode::Secure
 }
 
 pub(super) fn default_allowed_methods() -> Vec<String> {

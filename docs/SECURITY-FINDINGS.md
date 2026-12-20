@@ -46,6 +46,12 @@ Severities for F1–F16 and P/N were assigned when this ledger was consolidated
 | F32 | Test | Fixed | Mutation testing: removing the canonical-timestamp check failed no test | / `forged_identity::test_blocks_noncanonical_timestamp_spelling` (fails with the check removed) |
 | F33 | Test | Fixed | No test for `/healthz`/`/metrics` gating from a non-loopback peer, or for `keygen` file modes | / `transport::test_health_and_metrics_hidden_from_non_loopback_peer` (fails with gating removed), `forged_identity::test_keygen_file_modes_and_no_overwrite` (Unix) |
 | F34 | Low | Fixed | No compiler guard kept `src/` free of `unsafe` | `#![forbid(unsafe_code)]` in `lib.rs`, `main.rs` / compiler |
+| F35 | High | Fixed | JSON-RPC parser discrepancy: `serde_json` keeps the last of duplicate keys, so `{"method":"admin/reset","method":"tools/list"}` (or `"meth\u006fd"`, or a duplicate `params.name`) was authorized as one request while a first-wins upstream could run another | `src/jsonrpc.rs` `parse_request` rejects duplicate keys at every depth, after escape decoding / `jsonrpc::tests::duplicate_keys_are_rejected_at_every_depth` (asserts serde_json alone is last-wins), `secure_mode::test_duplicate_key_smuggling_is_blocked`; mutation M25 (lenient parse) killed by both |
+| F36 | Med | Fixed | Other parse ambiguities reached authorization: any `jsonrpc` value, unknown top-level members, non-scalar `id`, scalar `params`, any media type or charset, and a second `Content-Type` header (every value is forwarded) | `src/jsonrpc.rs`, `proxy/handler.rs` (exactly one `application/json`, optional `charset=utf-8`, else `415`) / `jsonrpc::tests::ambiguous_envelopes_are_rejected`, `secure_mode::test_only_one_json_content_type_is_forwarded`; M29, M30 killed |
+| F37 | High | Fixed | No per-key or per-tool authorization: every trusted key could call every allowed method and any tool | `policy/eval.rs` `authorize`, `[[identity]]` tables (methods narrow the global list; `tools/call` default-deny per tool in secure mode) / `policy::tests::identity_lists_narrow_methods_and_tools`, `tools_are_default_deny_in_secure_mode`, `secure_mode::test_secure_mode_per_identity_and_per_tool_authorization`; M27, M28 killed |
+| F38 | High | Fixed | Development mode was the default: a policy without `deployment_mode` trusted any non-revoked key, kept replay state in memory only, and could disable signatures (was N9) | `policy/defaults.rs` (`Secure`), `validate.rs` `validate_secure_mode`: `require_ml_dsa`, a trusted key, `replay_state_path`, no classical fallback, `audit_fail_closed` are mandatory / `policy::tests::omitted_deployment_mode_is_secure_and_fails_closed`, `secure_mode_refuses_every_weakening`, `secure_mode::test_default_mode_is_secure_and_refuses_weak_startup`; M26, M31 killed |
+| F39 | Med | Fixed | Identity and tool configuration errors (duplicate names or keys, a method outside the global list, unknown table keys, empty or control-character names) would have been silent | `policy/validate.rs` `validate_identities`, `normalize_names` / `policy::tests::identity_config_errors_fail_startup` |
+| F40 | Low | Fixed | Secure mode loaded a policy file writable by group or others (Unix) | `policy/mod.rs` `check_not_writable_by_others` / `policy::tests::secure_policy_writable_by_others_is_refused` (Unix only) |
 | F31 | Test | Fixed | No live test for keys or signatures sized for other ML-DSA parameter sets, or for a 0-byte body | / `forged_identity::test_blocks_other_ml_dsa_parameter_set_sizes`, `framing_bounds::test_zero_byte_body_is_rejected` |
 | F27 | Test | Fixed | Downgrade test had no positive control, so a broken classical TLS path would also pass it | / `downgrade::test_classical_upstream_needs_explicit_policy_opt_in` |
 
@@ -71,15 +77,25 @@ Severities for F1–F16 and P/N were assigned when this ledger was consolidated
 | N3 | Med | Open | No coverage-guided fuzzing (envelope, header canonicalization, WAL loader, audit verifier) | `cargo-fuzz` targets |
 | N4 | Low | Open | Zeroization cannot reach allocator or crate copies | Locked pages / a secret-handling design |
 | N5 | Med | Open (by design) | Listener is plain HTTP and does not authenticate clients | An authenticating TLS terminator in front |
-| N6 | Med | Open (by design) | Policy file is trusted, unsigned input | Deployment integrity / file permissions |
+| N6 | Med | Open (by design) | Policy file is trusted, unsigned input. Secure mode refuses a group/other-writable file on Unix (F40); Windows ACLs and the file owner are not checked | Deployment integrity; policy signing |
 | N7 | Med | Open | `rustls`, `aws-lc-rs`, `hyper`, `axum` are not reviewed here | Dependency review; `cargo audit` runs in CI |
 | N8 | Low | Open | A backwards clock jump inside the epoch is not detected | Monotonic-clock cross-check |
-| N9 | Low | Open | Secure mode accepts `require_ml_dsa = false`, which makes the allowlist meaningless | Owner decision (changes startup behavior) |
 
 N2 (no dependency audit) is closed: the CI `Dependency audit` job runs
 `cargo audit` on every push and pull request.
 
 ## Upgrade notes
+
+- F38 (breaking): a policy without `deployment_mode` is now secure mode. It
+  fails to start unless it has `require_ml_dsa = true`, a trusted key,
+  `replay_state_path`, `allow_classical_fallback = false` and
+  `audit_fail_closed = true`. To keep the old behavior for local testing,
+  write `deployment_mode = "development"`.
+- F37 (breaking in secure mode): `tools/call` is denied unless the tool is in
+  the signer's `[[identity]] allowed_tools` or the global `allowed_tools`.
+- F35/F36 (breaking for non-conforming clients): bodies with duplicate keys,
+  extra top-level members, `jsonrpc` other than `"2.0"`, or a non-JSON
+  `Content-Type` are rejected.
 
 - F21: replay records written by 0.4.1 or earlier carry an expiry one second
   shorter. They age out within one window.

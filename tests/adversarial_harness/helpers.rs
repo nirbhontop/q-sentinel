@@ -311,10 +311,23 @@ pub fn policy_toml(ca_pem: &Path, revoked: &[String], extra: &str) -> String {
     } else {
         "allow_classical_fallback = false\n"
     };
+    // Secure mode is the default. Most tests exercise one mechanism and use
+    // development mode, written explicitly; secure-mode tests set their own.
+    let ml_dsa = if extra.contains("require_ml_dsa") {
+        ""
+    } else {
+        "require_ml_dsa = true\n"
+    };
+    let mode = if extra.contains("deployment_mode") {
+        ""
+    } else {
+        "deployment_mode = \"development\"\n"
+    };
     format!(
         "schema_version = 1\n\
+         {mode}\
          {fallback}\
-         require_ml_dsa = true\n\
+         {ml_dsa}\
          {window}\
          revoked_key_sha3 = [{revoked}]\n\
          upstream_ca_pem = \"{}\"\n\

@@ -196,11 +196,12 @@ Non-goals for the crypto layer:
 ## 7. Non-Goals (Out of scope)
 
 - Confidentiality of client-to-proxy traffic; q-sentinel does not terminate TLS.
-- Client authentication and per-client authorization.
-- Per-tool and per-key authorization. `allowed_methods` gates JSON-RPC methods
-  (`src/proxy/enforce.rs`), but the tool named in `tools/call` and its
-  arguments are not checked, and every allowed key gets the same methods
-  (`docs/AUTHORIZATION.md`).
+- Client authentication at the transport layer. Clients are identified only
+  by the ML-DSA-65 key that signs each request.
+- Authorization of tool arguments and resource URIs. Methods and the
+  `tools/call` tool name are authorized per key (`src/policy/eval.rs`
+  `authorize`, docs/AUTHORIZATION.md); what a permitted tool does with its
+  arguments is the upstream's responsibility.
 - Remote attestation of the upstream or of the proxy binary.
 - Protection against a compromised host, root/admin attacker, or memory
   scraper.

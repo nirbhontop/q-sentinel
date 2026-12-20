@@ -125,6 +125,7 @@ fn parse_hex_header(
     hex::decode(raw).map_err(|_| EnvelopeFailure::MalformedHeader(name))
 }
 
+/// Verify the envelope and return the signer's key fingerprint.
 pub(super) async fn verify_envelope(
     state: &ProxyState,
     headers: &HeaderMap,
@@ -132,7 +133,7 @@ pub(super) async fn verify_envelope(
     path: &str,
     query: &str,
     body: Bytes,
-) -> Result<(), EnvelopeFailure> {
+) -> Result<String, EnvelopeFailure> {
     let version = single_header(headers, crypto::VERSION_HEADER)?;
     if version != crypto::ENVELOPE_VERSION {
         return Err(EnvelopeFailure::UnsupportedVersion);
@@ -239,29 +240,50 @@ pub(super) async fn verify_envelope(
         },
     })?;
 
-    Ok(())
+    Ok(fingerprint)
 }
 
-/// Extract the JSON-RPC `method` field from a buffered body and check it
-/// against `allowed_methods`. Returns `Some(detail)` to deny, `None` to allow.
-pub(super) fn check_jsonrpc_method(
+/// A request body rejected by JSON-RPC parsing or authorization.
+pub(super) enum JsonRpcDenial {
+    /// Not a strict, unambiguous JSON-RPC 2.0 request.
+    Malformed(String),
+    /// Parsed, but the method is not authorized for this signer.
+    Method(String),
+    /// Parsed, but the `tools/call` tool is not authorized for this signer.
+    Tool(String),
+}
+
+/// True for `application/json`, optionally with `charset=utf-8`. Any other
+/// media type, or another charset, could make the upstream decode the bytes
+/// differently from the authorization parse.
+pub(super) fn is_json_content_type(value: &str) -> bool {
+    let mut parts = value.split(';');
+    let media = parts.next().unwrap_or("").trim();
+    if !media.eq_ignore_ascii_case("application/json") {
+        return false;
+    }
+    parts.all(|param| {
+        let Some((name, value)) = param.split_once('=') else {
+            return false;
+        };
+        name.trim().eq_ignore_ascii_case("charset")
+            && value.trim().trim_matches('"').eq_ignore_ascii_case("utf-8")
+    })
+}
+
+/// Parse the body strictly and authorize it for `fingerprint`.
+pub(super) fn authorize_jsonrpc(
     policy: &crate::policy::Policy,
-    body: &axum::body::Bytes,
-) -> Option<String> {
-    let value: serde_json::Value = match serde_json::from_slice(body) {
-        Ok(v) => v,
-        Err(_) => return Some("reason=body_not_json".to_string()),
-    };
-    if value.is_array() {
-        return Some("reason=batch_not_supported".to_string());
-    }
-    let method = match value.get("method").and_then(|m| m.as_str()) {
-        Some(m) => m,
-        None => return Some("reason=method_missing_or_not_string".to_string()),
-    };
-    if policy.is_method_allowed(method) {
-        None
-    } else {
-        Some(format!("method={method}"))
-    }
+    fingerprint: Option<&str>,
+    body: &Bytes,
+) -> Result<(), JsonRpcDenial> {
+    let request = crate::jsonrpc::parse_request(body)
+        .map_err(|error| JsonRpcDenial::Malformed(error.reason()))?;
+    policy
+        .authorize(fingerprint, &request.method, request.tool.as_deref())
+        .map(|_| ())
+        .map_err(|denial| match denial {
+            crate::policy::AuthzDenial::Method { .. } => JsonRpcDenial::Method(denial.detail()),
+            crate::policy::AuthzDenial::Tool { .. } => JsonRpcDenial::Tool(denial.detail()),
+        })
 }

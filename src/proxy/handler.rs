@@ -9,7 +9,7 @@ use serde_json::json;
 
 use crate::policy::{find_policy_override, MAX_HEADER_BYTES};
 
-use super::enforce::{check_jsonrpc_method, verify_envelope};
+use super::enforce::{authorize_jsonrpc, is_json_content_type, verify_envelope, JsonRpcDenial};
 use super::framing::{header_block_bytes, validate_request_framing};
 use super::state::{Outcome, ProxyState};
 use super::upstream::{
@@ -164,6 +164,7 @@ pub(super) async fn proxy_handler(
         }
     };
 
+    let mut signer = None;
     if state.policy.require_ml_dsa() {
         let verified = verify_envelope(
             &state,
@@ -174,22 +175,51 @@ pub(super) async fn proxy_handler(
             body.clone(),
         )
         .await;
-        if let Err(failure) = verified {
-            let (event, detail) = failure.audit_fields();
-            failure.record(&state.metrics);
-            return block(&state, failure.status(), failure.outcome(), event, &detail).await;
+        match verified {
+            Ok(fingerprint) => signer = Some(fingerprint),
+            Err(failure) => {
+                let (event, detail) = failure.audit_fields();
+                failure.record(&state.metrics);
+                return block(&state, failure.status(), failure.outcome(), event, &detail).await;
+            }
         }
     }
 
-    if let Some(denied) = check_jsonrpc_method(&state.policy, &body) {
+    // The upstream must decode these bytes the way the authorization parse
+    // did, so exactly one Content-Type, one media type and one charset are
+    // accepted. Every Content-Type value is forwarded, so a second one would
+    // reach the upstream unchecked.
+    let mut content_types = parts
+        .headers
+        .get_all(axum::http::header::CONTENT_TYPE)
+        .iter();
+    let content_type_ok = match (content_types.next(), content_types.next()) {
+        (Some(value), None) => value.to_str().is_ok_and(is_json_content_type),
+        _ => false,
+    };
+    if !content_type_ok {
         return block(
             &state,
-            StatusCode::FORBIDDEN,
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
             Outcome::JsonRpcMethodDenied,
-            "jsonrpc_method_denied",
-            &denied,
+            "content_type_rejected",
+            "expected=application/json",
         )
         .await;
+    }
+
+    if let Err(denial) = authorize_jsonrpc(&state.policy, signer.as_deref(), &body) {
+        let (outcome, event, detail) = match denial {
+            JsonRpcDenial::Malformed(detail) | JsonRpcDenial::Method(detail) => (
+                Outcome::JsonRpcMethodDenied,
+                "jsonrpc_method_denied",
+                detail,
+            ),
+            JsonRpcDenial::Tool(detail) => {
+                (Outcome::JsonRpcToolDenied, "jsonrpc_tool_denied", detail)
+            }
+        };
+        return block(&state, StatusCode::FORBIDDEN, outcome, event, &detail).await;
     }
 
     let request_timeout = Duration::from_secs(state.policy.request_timeout_secs());

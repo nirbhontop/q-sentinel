@@ -24,7 +24,7 @@ proxy and reading its answers.
 cargo build --release                                   # Rust 1.85+
 q-sentinel keygen --out-dir ./keys                      # agent.priv, agent.pub, prints fingerprint
 q-sentinel policy validate --policy policy.toml         # non-zero exit on any error
-q-sentinel policy explain  --policy policy.toml [--method M] [--fingerprint F]
+q-sentinel policy explain  --policy policy.toml [--fingerprint F] [--method M] [--tool T]
 q-sentinel proxy --policy policy.toml --listen 127.0.0.1:8443 \
   --upstream https://mcp.example.com --audit-log audit.jsonl [--allow-remote-listen]
 q-sentinel sign --privkey keys/agent.priv --file request.json \
@@ -33,9 +33,17 @@ q-sentinel audit-check --log audit.jsonl [--expect-hash <terminal-sha3>]
 ```
 
 - `keygen` refuses to overwrite and writes the seed `0600` on Unix. On
-  Windows, set the file ACL yourself. Put the printed fingerprint in
-  `allowed_key_sha3`; to rotate, add the new one and move the old one to
+  Windows, set the file ACL yourself. Put the printed fingerprint in an
+  `[[identity]]` table (`key_sha3`) with the tools it may call; to rotate, add
+  a new identity for the new key and move the old fingerprint to
   `revoked_key_sha3`.
+- Secure mode is the default when `deployment_mode` is omitted. The proxy
+  exits at startup, with a message naming the field, unless
+  `require_ml_dsa = true`, at least one key is trusted, `replay_state_path` is
+  set, `allow_classical_fallback = false` and `audit_fail_closed = true`. On
+  Unix it also exits if the policy file is writable by group or others
+  (`chmod go-w policy.toml`). Write `deployment_mode = "development"` only for
+  local testing.
 - `sign` prints five headers. Send them unchanged, with exactly the method,
   path, query, `content-type` and body bytes you signed. Any re-serialization
   breaks the signature.
@@ -57,7 +65,9 @@ Every non-200 is a JSON body `{"error","event","detail"}` and an audit entry.
 | 403 | `revoked_key` / `key_not_allowed` | Check the fingerprint against the policy lists |
 | 403 | `envelope_signature_invalid` | Sign the exact bytes and request line sent |
 | 403 | `nonce_replay` | Re-sign; never reuse an envelope |
-| 403 | `jsonrpc_method_denied` | Method not in `allowed_methods`, batch, or non-JSON body |
+| 403 | `jsonrpc_method_denied` | Method not in `allowed_methods` or not in the signer's `[[identity]]` list (`identity=` in detail), or the body failed the strict parse (`reason=duplicate_key`, `batch_not_supported`, `jsonrpc_version_not_2.0`, `unknown_member`, ...; see docs/AUTHORIZATION.md) |
+| 403 | `jsonrpc_tool_denied` | `tools/call` tool not in the identity's or global `allowed_tools`; in secure mode no list means no tools |
+| 415 | `content_type_rejected` | `Content-Type` is not exactly one `application/json` (optional `charset=utf-8`) |
 | 405 | `method_not_allowed` | Only `POST` is proxied |
 | 413 | `request_body_rejected` | Body exceeds `max_body_bytes` |
 | 429 | `concurrency_limit` | More than `max_concurrent_requests` in flight |

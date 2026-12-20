@@ -101,6 +101,9 @@ enum PolicyAction {
         /// JSON-RPC method to check authorization for.
         #[arg(long)]
         method: Option<String>,
+        /// Tool name for a `tools/call` check.
+        #[arg(long)]
+        tool: Option<String>,
         /// Key fingerprint (SHA3-256 hex) to check authorization for.
         #[arg(long)]
         fingerprint: Option<String>,
@@ -168,15 +171,20 @@ fn policy_command(action: &PolicyAction) -> Result<(), Box<dyn std::error::Error
             println!("  deployment_mode:   {:?}", p.deployment_mode());
             println!("  require_ml_dsa:    {}", p.require_ml_dsa());
             println!(
-                "  allowed_keys:      {}",
-                if p.allowed_key_sha3().is_empty() {
-                    if p.is_secure_mode() {
-                        "NONE (secure mode: would reject all)".to_string()
-                    } else {
-                        "any (open allowlist in development mode)".to_string()
-                    }
+                "  trusted_keys:      {}",
+                if p.allowed_key_sha3().is_empty() && p.identities().is_empty() {
+                    "any non-revoked key (development mode open allowlist)".to_string()
                 } else {
-                    format!("{} fingerprint(s)", p.allowed_key_sha3().len())
+                    format!(
+                        "{} in allowed_key_sha3, {} identit{}",
+                        p.allowed_key_sha3().len(),
+                        p.identities().len(),
+                        if p.identities().len() == 1 {
+                            "y"
+                        } else {
+                            "ies"
+                        }
+                    )
                 }
             );
             println!("  revoked_keys:      {}", p.revoked_key_sha3().len());
@@ -184,10 +192,26 @@ fn policy_command(action: &PolicyAction) -> Result<(), Box<dyn std::error::Error
                 "  allowed_methods:   {} method(s){}",
                 p.allowed_methods().len(),
                 if p.allowed_methods().is_empty() {
-                    " — ALL requests denied"
+                    " - ALL requests denied"
                 } else {
                     ""
                 }
+            );
+            println!(
+                "  allowed_tools:     {}",
+                match p.allowed_tools() {
+                    Some(tools) => format!("{} tool(s)", tools.len()),
+                    None if p.is_secure_mode() =>
+                        "none (tools/call denied unless an identity lists tools)".to_string(),
+                    None => "any (development mode, no tool list)".to_string(),
+                }
+            );
+            println!(
+                "  replay_state_path: {}",
+                p.replay_state_path().map_or(
+                    "none (in memory; replays possible after restart)".to_string(),
+                    |path| path.display().to_string()
+                )
             );
             println!("  sha3_hex:          {}", p.sha3_hex());
             Ok(())
@@ -195,52 +219,37 @@ fn policy_command(action: &PolicyAction) -> Result<(), Box<dyn std::error::Error
         PolicyAction::Explain {
             policy,
             method,
+            tool,
             fingerprint,
         } => {
             let p = Policy::load(policy)?;
             println!("policy: {}", policy.display());
             println!("deployment_mode: {:?}", p.deployment_mode());
-            println!(
-                "trust: {}",
-                if p.is_secure_mode() {
-                    "secure — only explicitly listed keys are trusted"
-                } else {
-                    "development — any non-revoked key is trusted (open allowlist)"
-                }
-            );
 
             if let Some(fp) = fingerprint {
-                let revoked = p.is_revoked(fp);
-                let allowed = p.is_key_allowed(fp);
+                let identity = p.identity_for(fp).map(|i| i.name().to_string());
                 println!("\nkey fingerprint: {fp}");
-                println!("  revoked:  {revoked}");
+                println!("  revoked:  {}", p.is_revoked(fp));
+                println!("  trusted:  {}", p.is_key_allowed(fp));
                 println!(
-                    "  allowed:  {allowed} — {}",
-                    match (revoked, allowed) {
-                        (true, _) => "DENIED (revoked)",
-                        (false, true) => "PERMITTED",
-                        (false, false) =>
-                            if p.allowed_key_sha3().is_empty() {
-                                "DENIED (secure mode: not in allowlist)"
-                            } else {
-                                "DENIED (not in allowed_key_sha3)"
-                            },
-                    }
+                    "  identity: {}",
+                    identity.as_deref().unwrap_or("(none: global lists apply)")
                 );
             }
 
             if let Some(m) = method {
-                let permitted = p.is_method_allowed(m);
-                println!("\nJSON-RPC method: {m}");
-                println!(
-                    "  authorization: {} — {}",
-                    if permitted { "PERMITTED" } else { "DENIED" },
-                    if permitted {
-                        "method is in allowed_methods"
-                    } else {
-                        "method is NOT in allowed_methods"
-                    }
-                );
+                if !fingerprint.as_ref().is_none_or(|fp| p.is_key_allowed(fp)) {
+                    println!("\n{m}: DENIED (key is not trusted)");
+                    return Ok(());
+                }
+                match p.authorize(fingerprint.as_deref(), m, tool.as_deref()) {
+                    Ok(_) => println!(
+                        "\n{m}{}: PERMITTED",
+                        tool.as_ref()
+                            .map_or(String::new(), |t| format!(" tool={t}"))
+                    ),
+                    Err(denial) => println!("\n{m}: DENIED ({})", denial.detail()),
+                }
             }
             Ok(())
         }

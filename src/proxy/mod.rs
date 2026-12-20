@@ -266,7 +266,7 @@ mod tests {
 
         let policy = Arc::new(
             Policy::parse(
-                "schema_version = 1\nallow_classical_fallback = false\nrequire_ml_dsa = true\nreplay_window_secs = 300\n",
+                "schema_version = 1\ndeployment_mode = \"development\"\nallow_classical_fallback = false\nrequire_ml_dsa = true\nreplay_window_secs = 300\n",
             )
             .unwrap(),
         );

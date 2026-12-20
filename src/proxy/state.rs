@@ -10,7 +10,7 @@ use crate::policy::Policy;
 
 use super::upstream::{Upstream, UpstreamPool};
 
-pub(super) const OUTCOMES: [&str; 16] = [
+pub(super) const OUTCOMES: [&str; 17] = [
     "ok",
     "policy_override",
     "sig_failure",
@@ -27,6 +27,7 @@ pub(super) const OUTCOMES: [&str; 16] = [
     "concurrency_limit",
     "stream_capacity",
     "jsonrpc_method_denied",
+    "jsonrpc_tool_denied",
 ];
 
 pub(super) const SIG_REASONS: [&str; 7] = [
@@ -68,12 +69,13 @@ pub(super) enum Outcome {
     ConcurrencyLimit = 13,
     StreamCapacity = 14,
     JsonRpcMethodDenied = 15,
+    JsonRpcToolDenied = 16,
 }
 
 // Metrics index fixed label arrays by enum discriminant. These checks turn a
 // variant added without its label into a compile error instead of a panic on
 // the request path.
-const _: () = assert!(Outcome::JsonRpcMethodDenied as usize + 1 == OUTCOMES.len());
+const _: () = assert!(Outcome::JsonRpcToolDenied as usize + 1 == OUTCOMES.len());
 const _: () = assert!(SigReason::UnsupportedVersion as usize + 1 == SIG_REASONS.len());
 const _: () = assert!(ReplayReason::Poisoned as usize + 1 == REPLAY_ERROR_REASONS.len());
 const _: () = assert!(StreamAbort::ReadError as usize + 1 == STREAM_ABORT_REASONS.len());

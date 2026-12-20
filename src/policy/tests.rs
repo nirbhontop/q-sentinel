@@ -3,13 +3,30 @@ use http::header::HeaderValue;
 use http::HeaderMap;
 use http::HeaderName;
 
+/// Development mode, written explicitly: secure mode is the default and
+/// these fixtures test other rules.
 const VALID: &str = r#"
 schema_version = 1
+deployment_mode = "development"
 allow_classical_fallback = false
 require_ml_dsa = true
 replay_window_secs = 300
 revoked_key_sha3 = []
 "#;
+
+const KEY_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const KEY_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const KEY_C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+/// A complete secure-mode policy (the default mode, so no
+/// `deployment_mode` line) plus `extra`. Top-level keys in `extra` must come
+/// before any `[[identity]]` table.
+fn secure(top: &str, tables: &str) -> String {
+    format!(
+        "schema_version = 1\nallow_classical_fallback = false\nrequire_ml_dsa = true\n\
+         replay_window_secs = 300\nreplay_state_path = \"state/replay.jsonl\"\n{top}\n{tables}"
+    )
+}
 
 // Development mode with an empty allowlist must still refuse a fingerprint
 // it cannot check against revocation.
@@ -216,16 +233,26 @@ fn path_allowlist_defaults_and_validates() {
 #[test]
 fn shipped_example_policy_parses() {
     let policy = Policy::parse(include_str!("../../policy.example.toml")).unwrap();
+    assert!(
+        policy.is_secure_mode(),
+        "the shipped example must be secure"
+    );
     assert!(!policy.allow_classical_fallback());
     assert!(policy.require_ml_dsa());
+    assert!(policy.replay_state_path().is_some());
     assert!(policy.allowed_key_sha3().is_empty());
     assert!(policy.revoked_key_sha3().is_empty());
+    // The placeholder identity trusts no real key and may call no tool.
+    let placeholder = "0".repeat(64);
+    assert_eq!(policy.identities().len(), 1);
+    assert!(policy
+        .authorize(Some(&placeholder), "tools/call", Some("anything"))
+        .is_err());
 }
 
 #[test]
 fn development_mode_accepts_empty_allowlist() {
     let policy = Policy::parse(VALID).unwrap();
-    // Default is development mode.
     assert_eq!(policy.deployment_mode(), &DeploymentMode::Development);
     assert!(!policy.is_secure_mode());
     // Empty allowlist ok in development mode.
@@ -234,10 +261,9 @@ fn development_mode_accepts_empty_allowlist() {
 
 #[test]
 fn secure_mode_rejects_empty_allowlist() {
-    let text = format!("{VALID}\ndeployment_mode = \"secure\"\n");
-    let err = Policy::parse(&text).unwrap_err();
+    let err = Policy::parse(&secure("", "")).unwrap_err();
     assert!(
-        matches!(err, PolicyError::Invalid(ref msg) if msg.contains("non-empty allowed_key_sha3")),
+        matches!(err, PolicyError::Invalid(ref msg) if msg.contains("at least one trusted key")),
         "unexpected error: {err}"
     );
 }
@@ -245,8 +271,7 @@ fn secure_mode_rejects_empty_allowlist() {
 #[test]
 fn secure_mode_with_populated_allowlist_accepted() {
     let fingerprint = "aa".repeat(32);
-    let text =
-        format!("{VALID}\ndeployment_mode = \"secure\"\nallowed_key_sha3 = [\"{fingerprint}\"]\n");
+    let text = secure(&format!("allowed_key_sha3 = [\"{fingerprint}\"]"), "");
     let policy = Policy::parse(&text).unwrap();
     assert!(policy.is_secure_mode());
     assert!(policy.is_key_allowed(&fingerprint));
@@ -317,4 +342,244 @@ fn allowed_methods_deduplicates_entries() {
     let text = format!("{VALID}\nallowed_methods = [\"tools/list\", \"tools/list\", \"ping\"]\n");
     let policy = Policy::parse(&text).unwrap();
     assert_eq!(policy.allowed_methods().len(), 2);
+}
+
+// ---- P0: secure mode is the default and cannot be weakened ----
+
+#[test]
+fn omitted_deployment_mode_is_secure_and_fails_closed() {
+    // No deployment_mode, no keys, no replay path: an old-style minimal policy.
+    let minimal = "schema_version = 1\nallow_classical_fallback = false\nrequire_ml_dsa = true\nreplay_window_secs = 300\n";
+    let err = Policy::parse(minimal).unwrap_err().to_string();
+    assert!(err.contains("secure mode"), "{err}");
+    let policy = Policy::parse(&secure(&format!("allowed_key_sha3 = [\"{KEY_A}\"]"), "")).unwrap();
+    assert!(policy.is_secure_mode());
+    assert_eq!(policy.deployment_mode(), &DeploymentMode::Secure);
+}
+
+#[test]
+fn secure_mode_refuses_every_weakening() {
+    let key = format!("allowed_key_sha3 = [\"{KEY_A}\"]");
+    // Control: the complete secure policy loads.
+    Policy::parse(&secure(&key, "")).unwrap();
+    let cases = [
+        (
+            "require_ml_dsa = true",
+            "require_ml_dsa = false",
+            "require_ml_dsa = true",
+        ),
+        (
+            "allow_classical_fallback = false",
+            "allow_classical_fallback = true",
+            "allow_classical_fallback = false",
+        ),
+        (
+            "replay_state_path = \"state/replay.jsonl\"\n",
+            "",
+            "replay_state_path",
+        ),
+    ];
+    for (from, to, needle) in cases {
+        let text = secure(&key, "").replace(from, to);
+        let err = Policy::parse(&text).unwrap_err().to_string();
+        assert!(
+            err.contains(needle),
+            "{to:?} accepted or wrong error: {err}"
+        );
+    }
+    let err = Policy::parse(&secure(&format!("{key}\naudit_fail_closed = false"), ""))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("audit_fail_closed = true"), "{err}");
+    // Development mode still allows each of these, but only when chosen
+    // explicitly (no keys, no replay path, no signatures, classical TLS).
+    let dev = format!("{VALID}audit_fail_closed = false\n")
+        .replace("require_ml_dsa = true", "require_ml_dsa = false")
+        .replace(
+            "allow_classical_fallback = false",
+            "allow_classical_fallback = true",
+        );
+    let policy = Policy::parse(&dev).unwrap();
+    assert!(!policy.require_ml_dsa());
+}
+
+// ---- P0: per-identity, per-tool, default-deny authorization ----
+
+fn identity(name: &str, key: &str, rest: &str) -> String {
+    format!("[[identity]]\nname = \"{name}\"\nkey_sha3 = \"{key}\"\n{rest}\n")
+}
+
+#[test]
+fn identity_keys_are_trusted_and_revocation_still_wins() {
+    let tables = format!(
+        "{}{}",
+        identity("agent-a", KEY_A, ""),
+        identity("agent-b", &KEY_B.to_ascii_uppercase(), "")
+    );
+    let policy = Policy::parse(&secure(
+        &format!("revoked_key_sha3 = [\"{KEY_B}\"]"),
+        &tables,
+    ))
+    .unwrap();
+    assert!(policy.is_key_allowed(KEY_A));
+    assert!(
+        !policy.is_key_allowed(KEY_B),
+        "revoked identity key allowed"
+    );
+    assert!(!policy.is_key_allowed(KEY_C), "unlisted key allowed");
+    assert_eq!(policy.identity_for(KEY_A).unwrap().name(), "agent-a");
+    // Fingerprints are normalized at load.
+    assert_eq!(policy.identity_for(KEY_B).unwrap().key_sha3(), KEY_B);
+}
+
+#[test]
+fn tools_are_default_deny_in_secure_mode() {
+    let policy = Policy::parse(&secure(&format!("allowed_key_sha3 = [\"{KEY_A}\"]"), "")).unwrap();
+    assert!(policy.authorize(Some(KEY_A), "tools/list", None).is_ok());
+    assert_eq!(
+        policy
+            .authorize(Some(KEY_A), "tools/call", Some("search"))
+            .unwrap_err(),
+        AuthzDenial::Tool {
+            tool: "search".into(),
+            identity: None
+        }
+    );
+    // Development mode without a tool list keeps the permissive behavior.
+    let dev = Policy::parse(VALID).unwrap();
+    assert!(dev
+        .authorize(Some(KEY_A), "tools/call", Some("search"))
+        .is_ok());
+}
+
+#[test]
+fn identity_lists_narrow_methods_and_tools() {
+    let tables = format!(
+        "{}{}",
+        identity(
+            "reader",
+            KEY_A,
+            "allowed_methods = [\"initialize\", \"tools/list\", \"tools/call\"]\nallowed_tools = [\"read_file\"]"
+        ),
+        identity("pinger", KEY_B, "allowed_methods = [\"ping\"]")
+    );
+    let top = format!("allowed_key_sha3 = [\"{KEY_C}\"]\nallowed_tools = [\"search\"]");
+    let policy = Policy::parse(&secure(&top, &tables)).unwrap();
+
+    // reader: own tool list replaces the global one.
+    assert_eq!(
+        policy
+            .authorize(Some(KEY_A), "tools/call", Some("read_file"))
+            .unwrap(),
+        Some("reader".into())
+    );
+    assert_eq!(
+        policy
+            .authorize(Some(KEY_A), "tools/call", Some("search"))
+            .unwrap_err()
+            .detail(),
+        "tool=search identity=reader"
+    );
+    assert_eq!(
+        policy
+            .authorize(Some(KEY_A), "ping", None)
+            .unwrap_err()
+            .detail(),
+        "method=ping identity=reader"
+    );
+    // pinger: only ping, even though tools/call is globally allowed.
+    assert!(policy.authorize(Some(KEY_B), "ping", None).is_ok());
+    assert!(matches!(
+        policy.authorize(Some(KEY_B), "tools/call", Some("search")),
+        Err(AuthzDenial::Method { .. })
+    ));
+    // KEY_C has no identity: global methods and the global tool list.
+    assert_eq!(
+        policy
+            .authorize(Some(KEY_C), "tools/call", Some("search"))
+            .unwrap(),
+        None
+    );
+    assert!(policy
+        .authorize(Some(KEY_C), "tools/call", Some("read_file"))
+        .is_err());
+    // A method outside the global ceiling is denied for everyone.
+    assert!(policy.authorize(Some(KEY_C), "admin/reset", None).is_err());
+    // tools/call without a tool name is denied, never treated as allowed.
+    assert!(policy.authorize(Some(KEY_C), "tools/call", None).is_err());
+    // Tool names match exactly: no case folding, no prefix.
+    assert!(policy
+        .authorize(Some(KEY_C), "tools/call", Some("Search"))
+        .is_err());
+    assert!(policy
+        .authorize(Some(KEY_C), "tools/call", Some("search "))
+        .is_err());
+}
+
+#[test]
+fn identity_config_errors_fail_startup() {
+    let ok = identity("a", KEY_A, "");
+    let cases = [
+        (
+            format!("{ok}{}", identity("a", KEY_B, "")),
+            "used more than once",
+        ),
+        (
+            format!("{ok}{}", identity("b", KEY_A, "")),
+            "more than one identity",
+        ),
+        (identity("bad name", KEY_A, ""), "identity name"),
+        (identity("", KEY_A, ""), "identity name"),
+        (identity("a", "nothex", ""), "64-character hex"),
+        (
+            identity("a", KEY_A, "allowed_methods = [\"admin/reset\"]"),
+            "not in the global allowed_methods",
+        ),
+        (
+            identity("a", KEY_A, "allowed_tools = [\"\"]"),
+            "must not be empty",
+        ),
+        (
+            identity("a", KEY_A, "allowed_tools = [\"x\\u0007\"]"),
+            "control characters",
+        ),
+        (identity("a", KEY_A, "is_admin = true"), "unknown field"),
+        ("[[identity]]\nname = \"a\"\n".to_string(), "missing field"),
+    ];
+    for (tables, needle) in cases {
+        let err = Policy::parse(&secure("", &tables)).unwrap_err().to_string();
+        assert!(err.contains(needle), "{tables:?}: {err}");
+    }
+    let err = Policy::parse(&secure(
+        &format!("allowed_key_sha3 = [\"{KEY_A}\"]\nallowed_tools = [\"\"]"),
+        "",
+    ))
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("allowed_tools entry must not be empty"),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn secure_policy_writable_by_others_is_refused() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("policy.toml");
+    std::fs::write(
+        &path,
+        secure(&format!("allowed_key_sha3 = [\"{KEY_A}\"]"), ""),
+    )
+    .unwrap();
+    for (mode, ok) in [(0o600, true), (0o644, true), (0o664, false), (0o646, false)] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let result = Policy::load(&path);
+        assert_eq!(result.is_ok(), ok, "mode {mode:o}: {result:?}");
+    }
+    // Development mode does not check (explicit opt-out of hardening).
+    std::fs::write(&path, VALID).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    Policy::load(&path).unwrap();
 }

@@ -11,28 +11,31 @@ require_ml_dsa = true
 # Requests whose timestamps drift outside this window are rejected.
 replay_window_secs = 300
 
-# Trust posture for key allowlisting.
+# Trust posture. "secure" is the default when this line is omitted.
 #
-# "development" (default): an empty allowed_key_sha3 accepts any non-revoked
-#   key. Suitable for local development only.
+# "secure": the proxy refuses to start unless require_ml_dsa = true, at least
+#   one trusted key is configured (allowed_key_sha3 or an [[identity]] below),
+#   replay_state_path is set, allow_classical_fallback = false and
+#   audit_fail_closed = true. tools/call is denied unless the tool is listed.
 #
-# "secure": an empty allowed_key_sha3 is a startup error; every agent key must
-#   be explicitly registered. Required for any non-local deployment.
-#
-# Change this to "secure" and populate allowed_key_sha3 before deploying.
-deployment_mode = "development"
+# "development": open allowlist (any non-revoked key), optional replay
+#   persistence, any tool when no tool list is set. Local testing only, and
+#   it must be written out explicitly.
+deployment_mode = "secure"
 
 # SHA3-256 fingerprints of revoked ML-DSA-65 public keys, lowercase hex.
-# Revocation always wins over allowed_key_sha3.
+# Revocation always wins over allowed_key_sha3 and [[identity]] entries.
 revoked_key_sha3 = []
 
-# Allowlist of trusted SHA3-256 public-key fingerprints. Run:
-#   q-sentinel keygen --out-dir ./keys
-# and use the printed fingerprint here.
-# In secure mode this list must be non-empty.
+# Keys trusted with the global method and tool lists. Prefer [[identity]]
+# tables (bottom of this file), which can narrow both per key.
 # allowed_key_sha3 = [
 #   "aabbcc...64hexchars",
 # ]
+
+# Tools any trusted key may call through tools/call, unless its [[identity]]
+# sets its own allowed_tools. Omitted: no tool may be called in secure mode.
+# allowed_tools = ["search", "read_file"]
 
 # JSON-RPC method names the proxy will forward after signature verification.
 # Unlisted methods are rejected (403) and audited before reaching the upstream.
@@ -71,11 +74,12 @@ connect_timeout_secs = 10
 # Hard ceiling on in-memory nonce records. When full, new nonces are refused.
 max_replay_entries = 100000
 
-# Optional JSONL WAL that preserves replay protection across restarts. The
-# state file is exclusively locked for the process lifetime; a second process
-# fails to start rather than racing. Accepted nonces are fsynced before they
-# are acknowledged. Relative paths resolve against the working directory.
-# replay_state_path = "state/replay.jsonl"
+# JSONL WAL that preserves replay protection across restarts. Required in
+# secure mode. The file is exclusively locked for the process lifetime; a
+# second process fails to start rather than racing. Accepted nonces are
+# written and fsynced before they are acknowledged. Relative paths resolve
+# against the working directory, and the parent directory is created.
+replay_state_path = "state/replay.jsonl"
 
 # Maximum buffered request body and non-streaming response body, in bytes.
 max_body_bytes = 2097152
@@ -91,8 +95,9 @@ max_idle_per_host = 8
 idle_timeout_secs = 60
 
 # When true (default), a failed audit write turns the response into 503.
-# When false, the rejection still ships but the failure is reported on stderr
-# and counted in qsentinel_audit_failures_total. Neither mode is silent.
+# When false (development mode only), the rejection still ships but the
+# failure is reported on stderr and counted in qsentinel_audit_failures_total.
+# Neither mode is silent.
 audit_fail_closed = true
 
 # Health and metrics respond only to loopback peers unless this is enabled.
@@ -101,3 +106,16 @@ audit_fail_closed = true
 
 # Optional PEM bundle added to the Mozilla trust roots for the upstream.
 # upstream_ca_pem = "certs/private-ca.pem"
+
+# Per-key authorization. Each table binds one key fingerprint (printed by
+# `q-sentinel keygen`) to a name that appears in the audit log. allowed_methods
+# may only narrow the global allowed_methods; allowed_tools replaces the
+# global allowed_tools for this key. Unknown keys in a table are an error.
+#
+# REPLACE the placeholder fingerprint below. No real key hashes to all zeros,
+# so until you do, every request is rejected with key_not_allowed.
+[[identity]]
+name = "agent-1"
+key_sha3 = "0000000000000000000000000000000000000000000000000000000000000000"
+allowed_methods = ["initialize", "notifications/initialized", "ping", "tools/list", "tools/call"]
+allowed_tools = []

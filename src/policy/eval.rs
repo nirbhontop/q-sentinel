@@ -4,7 +4,7 @@
 use http::HeaderMap;
 use subtle::ConstantTimeEq;
 
-use super::{DeploymentMode, Policy, OVERRIDE_HEADERS, OVERRIDE_PREFIX};
+use super::{AuthzDenial, DeploymentMode, Identity, Policy, OVERRIDE_HEADERS, OVERRIDE_PREFIX};
 
 impl Policy {
     /// True when `path` is exactly one of the configured forwardable paths.
@@ -22,12 +22,12 @@ impl Policy {
         self.contains_fingerprint(&self.revoked_key_sha3, &candidate)
     }
 
-    /// Revocation takes precedence.
+    /// Revocation takes precedence. The trusted set is `allowed_key_sha3`
+    /// plus every `[[identity]]` key.
     ///
-    /// In `development` mode, an empty allowlist accepts any non-revoked key.
-    /// In `secure` mode, an empty allowlist is a startup error (see `validate`),
-    /// so reaching here with an empty list in secure mode is unreachable; we
-    /// conservatively deny to be safe.
+    /// An empty trusted set accepts any non-revoked key only in development
+    /// mode. In secure mode it is a startup error (see `validate`); reaching
+    /// here with one anyway denies.
     pub fn is_key_allowed(&self, fingerprint_sha3: &str) -> bool {
         // A malformed fingerprint is never allowed, including under an open
         // development allowlist: it cannot be checked against revocation.
@@ -37,11 +37,71 @@ impl Policy {
         if self.contains_fingerprint(&self.revoked_key_sha3, &candidate) {
             return false;
         }
-        if self.allowed_key_sha3.is_empty() {
-            // secure mode: deny (should have been caught by validate; defend anyway)
+        if self.allowed_key_sha3.is_empty() && self.identities.is_empty() {
             return self.deployment_mode == DeploymentMode::Development;
         }
         self.contains_fingerprint(&self.allowed_key_sha3, &candidate)
+            || self.identity_for(fingerprint_sha3).is_some()
+    }
+
+    /// The `[[identity]]` bound to this fingerprint, if any.
+    pub fn identity_for(&self, fingerprint_sha3: &str) -> Option<&Identity> {
+        let candidate = candidate_fingerprint(fingerprint_sha3)?;
+        self.identities
+            .iter()
+            .find(|identity| identity.key_sha3.as_bytes().ct_eq(&candidate).unwrap_u8() == 1)
+    }
+
+    /// Default-deny authorization of one parsed request.
+    ///
+    /// `fingerprint` is the verified signer (`None` only when `require_ml_dsa`
+    /// is off, which secure mode forbids). The method must be in the global
+    /// `allowed_methods` and, if the signer has an identity with its own list,
+    /// in that list too. For `tools/call` the tool must be in the identity's
+    /// `allowed_tools`, else the global `allowed_tools`; with neither set it is
+    /// denied in secure mode and allowed in development mode.
+    ///
+    /// Returns the identity name for the audit log on success.
+    pub fn authorize(
+        &self,
+        fingerprint: Option<&str>,
+        method: &str,
+        tool: Option<&str>,
+    ) -> Result<Option<String>, AuthzDenial> {
+        let identity = fingerprint.and_then(|fp| self.identity_for(fp));
+        let name = identity.map(|i| i.name.clone());
+        let method_denied = || AuthzDenial::Method {
+            method: method.to_string(),
+            identity: name.clone(),
+        };
+        if !self.allowed_methods_set.contains(method) {
+            return Err(method_denied());
+        }
+        if let Some(methods) = identity.and_then(|i| i.allowed_methods.as_ref()) {
+            if !methods.iter().any(|m| m == method) {
+                return Err(method_denied());
+            }
+        }
+        if method == "tools/call" {
+            let tool_denied = |tool: &str| AuthzDenial::Tool {
+                tool: tool.to_string(),
+                identity: name.clone(),
+            };
+            let Some(tool) = tool else {
+                return Err(tool_denied(""));
+            };
+            let list = identity
+                .and_then(|i| i.allowed_tools.as_ref())
+                .or(self.allowed_tools.as_ref());
+            let allowed = match list {
+                Some(list) => list.iter().any(|t| t == tool),
+                None => self.deployment_mode == DeploymentMode::Development,
+            };
+            if !allowed {
+                return Err(tool_denied(tool));
+            }
+        }
+        Ok(name)
     }
 
     fn contains_fingerprint(&self, list: &[String], candidate: &[u8]) -> bool {

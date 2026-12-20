@@ -23,5 +23,7 @@ mod latency;
 mod policy_bypass;
 #[path = "adversarial_harness/replay.rs"]
 mod replay;
+#[path = "adversarial_harness/secure_mode.rs"]
+mod secure_mode;
 #[path = "adversarial_harness/transport.rs"]
 mod transport;
