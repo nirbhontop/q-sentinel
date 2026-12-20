@@ -155,7 +155,14 @@ impl AuditLog {
             (GENESIS_HASH, 0)
         };
 
+        let created = !path.exists();
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
+        if created {
+            // Entries fsynced into a file whose name was never synced can
+            // vanish with it after a power failure.
+            file.sync_all()?;
+            crate::durable::sync_parent_dir(&path)?;
+        }
         let len = file.metadata()?.len();
         Ok(Self {
             path,

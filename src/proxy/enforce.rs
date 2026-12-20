@@ -14,6 +14,9 @@ pub(super) enum EnvelopeFailure {
     UnsupportedVersion,
     StaleTimestamp {
         skew_secs: u64,
+        /// Set when the proxy clock is behind its replay high-water mark by
+        /// more than the window (clock rollback), so nothing can be fresh.
+        clock_behind_secs: Option<u64>,
     },
     RevokedKey(String),
     KeyNotAllowed(String),
@@ -36,9 +39,16 @@ impl EnvelopeFailure {
                 "envelope_version_unsupported",
                 format!("expected={}", crypto::ENVELOPE_VERSION),
             ),
-            Self::StaleTimestamp { skew_secs } => {
-                ("timestamp_out_of_window", format!("skew_secs={skew_secs}"))
-            }
+            Self::StaleTimestamp {
+                skew_secs,
+                clock_behind_secs,
+            } => (
+                "timestamp_out_of_window",
+                match clock_behind_secs {
+                    Some(behind) => format!("skew_secs={skew_secs} clock_behind_secs={behind}"),
+                    None => format!("skew_secs={skew_secs}"),
+                },
+            ),
             Self::RevokedKey(fingerprint) => ("revoked_key", format!("fingerprint={fingerprint}")),
             Self::KeyNotAllowed(fingerprint) => {
                 ("key_not_allowed", format!("fingerprint={fingerprint}"))
@@ -190,6 +200,7 @@ pub(super) async fn verify_envelope(
     if !state.guard.timestamp_is_fresh(timestamp, now) {
         return Err(EnvelopeFailure::StaleTimestamp {
             skew_secs: now.abs_diff(timestamp),
+            clock_behind_secs: state.guard.clock_behind(now),
         });
     }
 
@@ -215,14 +226,14 @@ pub(super) async fn verify_envelope(
 
     let recorded = if state.guard.is_persistent() {
         let guard = Arc::clone(&state.guard);
-        tokio::task::spawn_blocking(move || guard.record_nonce(nonce, now))
+        tokio::task::spawn_blocking(move || guard.record_nonce(nonce, timestamp, now))
             .await
             .map_err(|_| EnvelopeFailure::ReplayState {
                 reason: ReplayReason::Persistence,
                 detail: "replay task failed".to_string(),
             })?
     } else {
-        state.guard.record_nonce(nonce, now)
+        state.guard.record_nonce(nonce, timestamp, now)
     };
     recorded.map_err(|error| match error {
         ReplayError::DuplicateNonce => EnvelopeFailure::Replay,

@@ -61,7 +61,7 @@ Every non-200 is a JSON body `{"error","event","detail"}` and an audit entry.
 | 403 | `policy_override_attempt` | Remove override headers; policy cannot be changed per request |
 | 403 | `path_not_allowed` | Use a path in `allowed_paths` (default `/mcp`) |
 | 403 | `envelope_headers_missing` / `envelope_headers_malformed` / `envelope_version_unsupported` | Send all five headers once; lowercase nonce hex; version `2` |
-| 403 | `timestamp_out_of_window` | Client clock is more than `replay_window_secs` off |
+| 403 | `timestamp_out_of_window` | Client clock is more than `replay_window_secs` off. With `clock_behind_secs=N` the proxy clock went back past its replay high-water mark: fix the proxy clock, never delete the replay file |
 | 403 | `revoked_key` / `key_not_allowed` | Check the fingerprint against the policy lists |
 | 403 | `envelope_signature_invalid` | Sign the exact bytes and request line sent |
 | 403 | `nonce_replay` | Re-sign; never reuse an envelope |
@@ -96,7 +96,7 @@ already started cannot be turned into an error status. It is cut, and a
 Fixed label sets; every series is present at zero.
 
 ```text
-qsentinel_requests_total{outcome="ok"|"policy_override"|"sig_failure"|"replay"|"revoked"|"downgrade"|"upstream_error"|"body_too_large"|"method_not_allowed"|"replay_error"|"path_not_allowed"|"header_too_large"|"bad_framing"|"concurrency_limit"|"stream_capacity"|"jsonrpc_method_denied"}
+qsentinel_requests_total{outcome="ok"|"policy_override"|"sig_failure"|"replay"|"revoked"|"downgrade"|"upstream_error"|"body_too_large"|"method_not_allowed"|"replay_error"|"path_not_allowed"|"header_too_large"|"bad_framing"|"concurrency_limit"|"stream_capacity"|"jsonrpc_method_denied"|"jsonrpc_tool_denied"}
 qsentinel_downgrade_blocks_total{reason="negotiated_group"}
 qsentinel_sig_failures_total{reason="missing_headers"|"malformed_headers"|"stale_timestamp"|"invalid_signature"|"revoked_key"|"key_not_allowed"|"unsupported_version"}
 qsentinel_replay_blocks_total

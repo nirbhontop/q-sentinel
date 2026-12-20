@@ -14,6 +14,7 @@
 pub mod audit;
 mod bounded_io;
 pub mod crypto;
+mod durable;
 pub mod jsonrpc;
 pub mod policy;
 pub mod proxy;

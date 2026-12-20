@@ -154,8 +154,11 @@ cache that refuses rather than evicts.
 - The system clock is roughly correct; a large skew rejects requests rather than
   accepting them. A clock before the Unix epoch is an error everywhere (request
   `503 clock_unavailable`, audit write refused, replay state fails to load),
-  never a silent `0`. A clock that jumps backwards inside the epoch is not
-  detected; nonces are still remembered for their full retention.
+  never a silent `0`. The replay guard keeps a persisted high-water mark (the
+  largest clock reading it used), so a forward jump followed by a correction
+  cannot make a forgotten nonce's timestamp fresh again; while the clock is
+  behind the mark by more than a window every request is refused
+  (`clock_behind_secs`). A clock that is consistently wrong is not detected.
 - The upstream server is reachable and speaks HTTPS with a certificate the
   configured roots trust.
 - `ml-dsa` implements FIPS 204 correctly and verification is safe against the

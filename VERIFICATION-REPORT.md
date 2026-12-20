@@ -127,5 +127,12 @@ No test in this repository proves these. Do not present them as guarantees.
 - **UNVERIFIED on Windows:** `keygen` file protection. On Unix,
   `test_keygen_file_modes_and_no_overwrite` checks modes `0600`/`0644`; no
   test checks Windows ACLs.
-- **UNVERIFIED:** robustness against fuzzed input. No fuzzing is done.
-- **Not enforced:** detection of a clock that jumps backwards after 1970.
+- **Smoke-fuzzed only:** four `cargo-fuzz` targets (`fuzz/README.md`), each
+  run 60 s locally on Windows with no failure: `envelope` 719,066 runs,
+  `jsonrpc_authorize` 280,152 (with the member-count oracle), `replay_wal`
+  3,481, `audit_verify` 4,201. The last two are file-I/O bound. This is a
+  smoke test, not a fuzzing campaign.
+- **Partly enforced:** clock rollback. A forward jump followed by a
+  correction cannot reopen replayed nonces (high-water mark, F41), and a
+  rollback past one window is reported as `clock_behind_secs`. A clock that is
+  wrong from the first start, and never jumps, is not detected.

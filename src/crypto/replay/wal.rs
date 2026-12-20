@@ -83,16 +83,27 @@ pub(super) fn drop_incomplete_trailing_record(path: &Path) -> Result<(), ReplayE
 
 pub(super) fn rewrite_state(
     path: &Path,
-    seen: &HashMap<[u8; NONCE_LEN], u64>,
+    seen: &HashMap<[u8; NONCE_LEN], Entry>,
+    high_water: u64,
 ) -> Result<(), ReplayError> {
     let tmp = state_temp_path(path);
     {
         let file = std::fs::File::create_new(&tmp)?;
         let mut writer = std::io::BufWriter::new(file);
-        for (nonce, expires_at) in seen {
+        let mark = serde_json::to_string(&HighWaterMark {
+            high_water_unix: high_water,
+        })
+        .map_err(|error| {
+            ReplayError::Persistence(format!("could not encode high-water mark: {error}"))
+        })?;
+        writer.write_all(mark.as_bytes())?;
+        writer.write_all(b"\n")?;
+        for (nonce, entry) in seen {
             let record = PersistedNonce {
                 nonce: hex::encode(nonce),
-                expires_at_unix: *expires_at,
+                expires_at_unix: entry.expires_at,
+                timestamp_unix: entry.timestamp,
+                accepted_at_unix: entry.accepted_at,
             };
             let line = serde_json::to_string(&record).map_err(|error| {
                 ReplayError::Persistence(format!("could not encode replay record: {error}"))
@@ -104,6 +115,9 @@ pub(super) fn rewrite_state(
         writer.get_ref().sync_all()?;
     }
     std::fs::rename(&tmp, path)?;
+    // Appends after a compaction go to the new file; without this sync a
+    // power failure can restore the old name and lose them.
+    crate::durable::sync_parent_dir(path)?;
     Ok(())
 }
 /// Crash-safe compaction target: same directory as the state file, random per

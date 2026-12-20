@@ -52,6 +52,11 @@ Severities for F1–F16 and P/N were assigned when this ledger was consolidated
 | F38 | High | Fixed | Development mode was the default: a policy without `deployment_mode` trusted any non-revoked key, kept replay state in memory only, and could disable signatures (was N9) | `policy/defaults.rs` (`Secure`), `validate.rs` `validate_secure_mode`: `require_ml_dsa`, a trusted key, `replay_state_path`, no classical fallback, `audit_fail_closed` are mandatory / `policy::tests::omitted_deployment_mode_is_secure_and_fails_closed`, `secure_mode_refuses_every_weakening`, `secure_mode::test_default_mode_is_secure_and_refuses_weak_startup`; M26, M31 killed |
 | F39 | Med | Fixed | Identity and tool configuration errors (duplicate names or keys, a method outside the global list, unknown table keys, empty or control-character names) would have been silent | `policy/validate.rs` `validate_identities`, `normalize_names` / `policy::tests::identity_config_errors_fail_startup` |
 | F40 | Low | Fixed | Secure mode loaded a policy file writable by group or others (Unix) | `policy/mod.rs` `check_not_writable_by_others` / `policy::tests::secure_policy_writable_by_others_is_refused` (Unix only) |
+| F41 | Med | Fixed | Clock jump: a sweep at a forward-jumped clock forgot every nonce, and once the clock came back their signed requests were fresh again and replayable, in the same process or after a restart (was N8) | `replay/mod.rs` high-water mark (largest clock reading used; a timestamp older than `high_water - window` is stale), persisted as the first WAL line and recovered from each record's `accepted_at_unix`; `timestamp_out_of_window` detail adds `clock_behind_secs` / `replay::tests::forward_clock_jump_cannot_reopen_pruned_nonces`, `high_water_line_survives_a_restart_that_dropped_every_record`, `clock_behind_reports_rollback_beyond_the_window`; M32-M34 killed |
+| F42 | Med | Fixed | Raising `replay_window_secs` across a restart kept each nonce only until the expiry computed under the old window, while its signed timestamp stayed fresh under the new one: replay accepted | `replay/load.rs` `expiry_for_window` recomputes expiry from the persisted signed timestamp (`timestamp_unix`); records from 0.4.3 get `stored + window` / `replay::tests::window_increase_across_restart_keeps_nonce_while_timestamp_is_fresh`, `legacy_record_gains_the_new_window_on_load`; M35, M36 killed |
+| F43 | Low | Fixed | WAL records accepted unknown fields | `#[serde(deny_unknown_fields)]` on records and the high-water line / `replay::tests::unknown_fields_in_replay_state_fail_closed` |
+| F44 | Med | Fixed (Unix) | Durability: replay compaction renamed the new file into place without syncing the directory, so after a power failure the old name could return and nonces appended and fsynced after the compaction were lost. A new audit log had the same gap | `src/durable.rs` `sync_parent_dir`, called after the WAL rename and when an audit log is created / `durable::tests::syncs_an_existing_parent_and_fails_closed_on_a_missing_one`. The test runs the path; it cannot simulate power loss. On Windows the sync is a no-op (N11) |
+| F45 | Med | Fixed | No coverage-guided fuzzing (was N3) | `fuzz/` (cargo-fuzz): `jsonrpc_authorize`, `envelope`, `replay_wal`, `audit_verify`, each with a property oracle; CI `fuzz` job runs each 60 s / with the F35 fix reverted, `jsonrpc_authorize` reports "accepted a body with duplicate keys" within 120 s from seeds that hold no duplicate |
 | F31 | Test | Fixed | No live test for keys or signatures sized for other ML-DSA parameter sets, or for a 0-byte body | / `forged_identity::test_blocks_other_ml_dsa_parameter_set_sizes`, `framing_bounds::test_zero_byte_body_is_rejected` |
 | F27 | Test | Fixed | Downgrade test had no positive control, so a broken classical TLS path would also pass it | / `downgrade::test_classical_upstream_needs_explicit_policy_opt_in` |
 
@@ -74,18 +79,28 @@ Severities for F1–F16 and P/N were assigned when this ledger was consolidated
 | ID | Sev | Status | Finding | Needed |
 |---|---|---|---|---|
 | N1 | High | Open | `ml-dsa` (RustCrypto FIPS 204) has no independent audit | External review or an audited backend |
-| N3 | Med | Open | No coverage-guided fuzzing (envelope, header canonicalization, WAL loader, audit verifier) | `cargo-fuzz` targets |
 | N4 | Low | Open | Zeroization cannot reach allocator or crate copies | Locked pages / a secret-handling design |
 | N5 | Med | Open (by design) | Listener is plain HTTP and does not authenticate clients | An authenticating TLS terminator in front |
 | N6 | Med | Open (by design) | Policy file is trusted, unsigned input. Secure mode refuses a group/other-writable file on Unix (F40); Windows ACLs and the file owner are not checked | Deployment integrity; policy signing |
 | N7 | Med | Open | `rustls`, `aws-lc-rs`, `hyper`, `axum` are not reviewed here | Dependency review; `cargo audit` runs in CI |
-| N8 | Low | Open | A backwards clock jump inside the epoch is not detected | Monotonic-clock cross-check |
+| N10 | Med | Open | The envelope binds no audience. A key trusted by two proxies can have a request captured at one replayed at the other inside the window, because each proxy has its own replay state | An audience field (policy `audience`, signed) in envelope v3; changes the wire format and every client |
+| N11 | Low | Open | Windows: no directory sync after rename (F44), and no ACL check on the policy (N6) or key files | Win32 `FlushFileBuffers` on a directory handle and ACL checks; not reachable from `#![forbid(unsafe_code)]` without a new dependency |
+| N12 | Low | Open | Header canonicalization in `proxy/enforce.rs` (`verify_envelope`) is not fuzzed directly; only the canonical message it feeds is | A target over `HeaderMap` input |
 
 N2 (no dependency audit) is closed: the CI `Dependency audit` job runs
 `cargo audit` on every push and pull request.
 
 ## Upgrade notes
 
+- F41/F42 (state format): replay WAL records now carry `timestamp_unix` and
+  `accepted_at_unix`, and a compacted file starts with
+  `{"high_water_unix":N}`. 0.4.3 records still load. A 0.4.3 binary refuses
+  the new file at startup (fail closed); to downgrade, move the file aside
+  and wait one replay window before starting the old binary.
+- F41 (operational): after the clock goes back more than one window, every
+  request is `403 timestamp_out_of_window` with `clock_behind_secs=N` until
+  the clock passes the high-water mark again. Fix the clock; do not delete
+  the replay file to "recover", because that reopens the replay gap.
 - F38 (breaking): a policy without `deployment_mode` is now secure mode. It
   fails to start unless it has `require_ml_dsa = true`, a trusted key,
   `replay_state_path`, `allow_classical_fallback = false` and

@@ -43,6 +43,7 @@ Each guarantee names the code that enforces it and a test that exercises it
 | JSON-RPC `method` must be in `allowed_methods` and in the signer's `[[identity]]` list; `tools/call` is default-deny per tool | `src/policy/eval.rs` `authorize` | `policy_bypass::test_blocks_jsonrpc_method_denied`, `secure_mode::test_secure_mode_per_identity_and_per_tool_authorization` |
 | The body is parsed strictly: a duplicate key at any depth, a batch, or any non-JSON-RPC-2.0 shape is rejected; exactly one `application/json` `Content-Type` is accepted | `src/jsonrpc.rs`, `src/proxy/handler.rs` | `secure_mode::test_duplicate_key_smuggling_is_blocked`, `test_only_one_json_content_type_is_forwarded` |
 | A nonce is rejected while its timestamp could be fresh; the cache is capped at `max_replay_entries`; with `replay_state_path` the nonce is fsynced before acceptance | `src/crypto/replay/` | `replay::*`, `src/crypto/replay/tests.rs` |
+| A forward clock jump and correction, or a larger window after a restart, cannot reopen a forgotten nonce (persisted high-water mark; expiry recomputed from the signed timestamp) | `src/crypto/replay/mod.rs`, `load.rs` | `forward_clock_jump_cannot_reopen_pruned_nonces`, `high_water_line_survives_a_restart_that_dropped_every_record`, `window_increase_across_restart_keeps_nonce_while_timestamp_is_fresh` |
 | New upstream connections must negotiate `X25519MLKEM768` on TLS 1.3 unless `allow_classical_fallback = true` | `src/proxy/upstream/tls.rs` | `downgrade::*` |
 | A failed upstream send is never retried (`502 send_ambiguous`) | `src/proxy/handler.rs` | `transport::test_ambiguous_send_is_not_retried` |
 | Streams stop at a byte cap, idle gap, lifetime cap, slow client or global stream limit, and each abort is audited | `src/proxy/upstream/stream.rs` | `transport::test_stream_*`, `test_slow_client_send_timeout_aborts_and_audits`, `test_global_stream_limit_rejects_excess_stream` |
@@ -65,12 +66,14 @@ src/
   audit.rs       hash-chained JSONL writer and verifier
   jsonrpc.rs     strict JSON-RPC 2.0 parse (duplicate keys, envelope shape)
   bounded_io.rs  length-capped line reader for local state files
+  durable.rs     parent-directory fsync after a rename or new state file (Unix)
   proxy/         mod.rs (server, /healthz, /metrics) · handler.rs (request pipeline) ·
                  enforce.rs (envelope, content type, authorization) · framing.rs ·
                  state.rs (metrics)
   proxy/upstream/ mod.rs (target, request build) · pool.rs · tls.rs (group check) · stream.rs
   main.rs        CLI: keygen, sign, proxy, audit-check, policy validate|explain
 tests/adversarial_harness/  threat-scoped live tests (real binary, real TLS mock upstream)
+fuzz/          cargo-fuzz targets with property oracles (separate workspace; fuzz/README.md)
 ```
 
 ## Threat boundaries and non-goals

@@ -16,6 +16,9 @@ cargo test --all-targets
 cargo test --release            # fat LTO, slow build
 ```
 
+Fuzz targets live in `fuzz/` (a separate workspace, nightly; see
+`fuzz/README.md`). CI runs each for 60 s.
+
 A CI test filter must match exactly one test. A filter that matches nothing
 passes silently.
 
@@ -34,9 +37,13 @@ Each invariant has a test. Changing one means changing that test on purpose.
   (`MAX_DETAIL_BYTES`), state-file lines (`bounded_io`), and live replay
   entries.
 - **Durability.** A nonce is fsynced before the request is accepted. Group
-  commit is allowed; acknowledging before the sync is not.
+  commit is allowed; acknowledging before the sync is not. A rename or a new
+  state file syncs its directory (`durable::sync_parent_dir`, Unix).
 - **Replay retention.** A nonce is kept until `now + 2·window + 1`
-  (`nonce_outlives_its_last_fresh_second`).
+  (`nonce_outlives_its_last_fresh_second`), recomputed on load for the
+  current window from its signed timestamp. A timestamp older than the
+  persisted high-water mark minus the window is stale
+  (`forward_clock_jump_cannot_reopen_pruned_nonces`).
 - **No retry** after a failed upstream send (`502 send_ambiguous`).
 - **Immutable policy.** No header, JSON-RPC field or upstream response changes
   it. Unknown keys are rejected. Revocation beats the allowlist.

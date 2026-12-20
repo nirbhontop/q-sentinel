@@ -108,3 +108,29 @@ jobs:
           name: verification-log-${{ github.sha }}
           path: .verification/last-run.log
           if-no-files-found: error
+
+  fuzz:
+    name: Fuzz smoke (60 s per target)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+      # Any panic or failed oracle exits non-zero and fails the job; the
+      # crashing input is uploaded below.
+      - name: Run every target
+        working-directory: fuzz
+        run: |
+          for target in $(cargo +nightly fuzz list); do
+            mkdir -p "corpus/$target"
+            cargo +nightly fuzz run "$target" "corpus/$target" "seeds/$target" -- -max_total_time=60
+          done
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ github.sha }}
+          path: fuzz/artifacts

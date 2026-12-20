@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -26,10 +27,35 @@ impl From<std::io::Error> for ReplayError {
     }
 }
 
+/// One WAL line for an accepted nonce. `timestamp_unix` (the signed request
+/// time) and `accepted_at_unix` (the proxy clock at acceptance) were added
+/// after 0.4.3; records without them are still read (see `load.rs`).
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PersistedNonce {
     nonce: String,
     expires_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timestamp_unix: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    accepted_at_unix: Option<u64>,
+}
+
+/// First line of a compacted WAL: the highest clock reading any sweep may
+/// have used. Kept so a restart cannot forget it when every record expired.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HighWaterMark {
+    high_water_unix: u64,
+}
+
+/// What the guard remembers about one accepted nonce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Entry {
+    expires_at: u64,
+    /// Signed request timestamp; `None` only for records from 0.4.3 or older.
+    timestamp: Option<u64>,
+    accepted_at: Option<u64>,
 }
 
 /// How many accepted nonces may pass between background expiry sweeps.
@@ -56,7 +82,7 @@ struct Wal {
 }
 
 struct ReplayState {
-    seen: HashMap<[u8; NONCE_LEN], u64>,
+    seen: HashMap<[u8; NONCE_LEN], Entry>,
     wal: Option<Wal>,
     since_prune: usize,
     /// Number of WAL appends written (not necessarily synced) so far.
@@ -68,7 +94,16 @@ struct ReplayState {
 /// A nonce is remembered for twice the replay window plus one second from the
 /// moment it is accepted: a fresh timestamp may be up to `window` seconds in
 /// the future, so a signed request using this nonce stays timestamp-valid
-/// through `now + 2 * window` inclusive.
+/// through `now + 2 * window` inclusive. On load the expiry is recomputed for
+/// the current window from the persisted signed timestamp, so a larger window
+/// after a restart cannot outlive the stored expiry.
+///
+/// **Clock high-water mark.** A sweep at clock reading `p` forgets nonces
+/// whose signed timestamp is older than `p - window`. If the clock jumped
+/// forward to `p` and came back, those timestamps would be fresh again with
+/// their nonces gone. So the guard keeps `high_water`, the largest clock
+/// reading it has used (persisted in the WAL), and treats any timestamp older
+/// than `high_water - window` as stale.
 ///
 /// The in-memory map never exceeds `max_entries`; a flood is rejected with
 /// `CacheExhausted` instead of silently evicting live replay evidence. With a
@@ -83,6 +118,8 @@ pub struct ReplayGuard {
     /// Highest `write_gen` known durable. Also serializes fsync leaders so one
     /// `sync_data` covers every append written before it (group commit).
     synced_gen: Mutex<u64>,
+    /// Largest clock reading used for acceptance or a sweep. See above.
+    high_water: AtomicU64,
 }
 
 impl ReplayGuard {
@@ -97,6 +134,7 @@ impl ReplayGuard {
                 write_gen: 0,
             }),
             synced_gen: Mutex::new(0),
+            high_water: AtomicU64::new(0),
         }
     }
 
@@ -107,10 +145,22 @@ impl ReplayGuard {
         max_entries: usize,
         state_path: Option<&Path>,
     ) -> Result<Self, ReplayError> {
+        let now = || unix_now().map_err(|error| ReplayError::Persistence(error.to_string()));
+        Self::open_at(window_secs, max_entries, state_path, now)
+    }
+
+    /// `open` with the clock injected, so tests can restart "at" a time.
+    pub(crate) fn open_at(
+        window_secs: u64,
+        max_entries: usize,
+        state_path: Option<&Path>,
+        clock: impl FnOnce() -> Result<u64, ReplayError>,
+    ) -> Result<Self, ReplayError> {
         let window_secs = window_secs.max(1);
         let max_entries = max_entries.max(1);
         let mut seen = HashMap::new();
         let mut wal = None;
+        let mut high_water = 0;
 
         if let Some(path) = state_path {
             if let Some(parent) = path.parent() {
@@ -120,9 +170,12 @@ impl ReplayGuard {
             }
             let lock = acquire_state_lock(path)?;
             drop_incomplete_trailing_record(path)?;
-            let now = unix_now().map_err(|error| ReplayError::Persistence(error.to_string()))?;
-            seen = load::load_live_records(path, now, max_entries)?;
-            rewrite_state(path, &seen)?;
+            let now = clock()?;
+            let loaded = load::load_live_records(path, now, window_secs, max_entries)?;
+            seen = loaded.seen;
+            // The load itself is a sweep at `now`.
+            high_water = loaded.high_water.max(now);
+            rewrite_state(path, &seen, high_water)?;
             let file = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -148,6 +201,7 @@ impl ReplayGuard {
                 write_gen: 0,
             }),
             synced_gen: Mutex::new(0),
+            high_water: AtomicU64::new(high_water),
         })
     }
 
@@ -155,22 +209,44 @@ impl ReplayGuard {
         self.window_secs
     }
 
-    /// Cheapest check first: is the timestamp inside the allowed window?
+    /// Cheapest check first: is the timestamp inside the allowed window, and
+    /// not older than `high_water - window` (see the type docs)?
     pub fn timestamp_is_fresh(&self, timestamp: u64, now: u64) -> bool {
         now.abs_diff(timestamp) <= self.window_secs
+            && timestamp.saturating_add(self.window_secs) >= self.high_water()
     }
 
-    /// Record a nonce after signature verification. The nonce is persisted and
-    /// fsynced before it becomes accepted in memory; on a persistence error the
-    /// request fails closed and nothing is inserted.
-    pub fn record_nonce(&self, nonce: [u8; NONCE_LEN], now: u64) -> Result<(), ReplayError> {
+    /// Largest clock reading this guard has used, restored from the WAL.
+    pub fn high_water(&self) -> u64 {
+        self.high_water.load(Ordering::Acquire)
+    }
+
+    /// `Some(seconds)` when `now` is behind the high-water mark by more than
+    /// the window: the clock went back, and no current request can be fresh.
+    pub fn clock_behind(&self, now: u64) -> Option<u64> {
+        let high_water = self.high_water();
+        (now.saturating_add(self.window_secs) < high_water).then(|| high_water - now)
+    }
+
+    /// Record a nonce after signature verification. `timestamp` is the
+    /// signed request time, persisted so a restart can recompute the expiry.
+    /// The nonce is persisted and fsynced before it becomes accepted in
+    /// memory; on a persistence error the request fails closed.
+    pub fn record_nonce(
+        &self,
+        nonce: [u8; NONCE_LEN],
+        timestamp: u64,
+        now: u64,
+    ) -> Result<(), ReplayError> {
         let mut state = self.state.lock().map_err(|_| ReplayError::Poisoned)?;
+        // Raised before any sweep below can use `now`.
+        self.high_water.fetch_max(now, Ordering::AcqRel);
 
         if state.seen.contains_key(&nonce) {
             return Err(ReplayError::DuplicateNonce);
         }
         if state.seen.len() >= self.max_entries || state.since_prune >= PRUNE_INTERVAL {
-            state.seen.retain(|_, expires_at| *expires_at > now);
+            state.seen.retain(|_, entry| entry.expires_at > now);
             state.since_prune = 0;
         }
         if state.seen.len() >= self.max_entries {
@@ -196,6 +272,8 @@ impl ReplayGuard {
             let record = PersistedNonce {
                 nonce: hex::encode(nonce),
                 expires_at_unix: expires_at,
+                timestamp_unix: Some(timestamp),
+                accepted_at_unix: Some(now),
             };
             let mut line = serde_json::to_string(&record).map_err(|error| {
                 ReplayError::Persistence(format!("could not encode replay record: {error}"))
@@ -223,7 +301,14 @@ impl ReplayGuard {
         // Reserve in memory before the fsync so a concurrent duplicate is
         // rejected while this append is in flight. If the sync fails the nonce
         // stays burned (fail closed) and the request is refused.
-        state.seen.insert(nonce, expires_at);
+        state.seen.insert(
+            nonce,
+            Entry {
+                expires_at,
+                timestamp: Some(timestamp),
+                accepted_at: Some(now),
+            },
+        );
         state.since_prune = state.since_prune.saturating_add(1);
 
         let ReplayState { seen, wal, .. } = &mut *state;
@@ -231,7 +316,7 @@ impl ReplayGuard {
             if wal.lines > self.max_entries.saturating_mul(2) {
                 // The rewrite fsyncs the compacted file, which already
                 // contains every entry written so far.
-                rewrite_state(&wal.path, seen)?;
+                rewrite_state(&wal.path, seen, self.high_water())?;
                 wal.file = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
