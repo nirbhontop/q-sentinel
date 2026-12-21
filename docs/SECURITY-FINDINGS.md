@@ -11,7 +11,7 @@ Status values:
 - **Open:** not fixed in this codebase; needs external work.
 
 Severities for F1–F16 and P/N were assigned when this ledger was consolidated
-(0.4.3). The 0.3.0 pass recorded none.
+(0.4.3). The 0.3.0 pass recorded none. F35–F45 were fixed in 0.5.0.
 
 ## Fixed
 

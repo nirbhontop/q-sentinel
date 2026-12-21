@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "q-sentinel"
-version = "0.4.3"
+version = "0.5.0"
 dependencies = [
  "axum",
  "clap",

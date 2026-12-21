@@ -1,6 +1,6 @@
 # q-sentinel threat model
 
-Version: 0.4.3 (envelope v2). This document states what q-sentinel defends
+Version: 0.5.0 (envelope v2). This document states what q-sentinel defends
 against, what it assumes, and what it does not cover.
 
 ## 1. What q-sentinel is

@@ -1,6 +1,6 @@
 # Q-Sentinel Identity Model
 
-Applies to `main` after v0.4.3 (unreleased).
+Applies to v0.5.0 and later.
 
 ## 1. Model
 
