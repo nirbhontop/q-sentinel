@@ -1,0 +1,1018 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Fail-closed enforcement for signed MCP JSON-RPC traffic with q-sentinel — Field report QS-05</title>
+  <meta name="description" content="Field report QS-05: envelope v2, strict JSON-RPC parsing, durable replay protection, PQ TLS and an audited gate for MCP agent traffic, with dated verification evidence from v0.5.0.">
+  <meta name="theme-color" content="#f7f7f3">
+  <meta property="og:title" content="Fail-closed enforcement for signed MCP JSON-RPC traffic with q-sentinel">
+  <meta property="og:description" content="Field report QS-05 (v0.5.0): envelope v2, strict JSON-RPC parsing, durable replay protection, post-quantum TLS and an audited gate for MCP agent traffic.">
+  <meta property="og:type" content="article">
+  <meta property="og:url" content="https://q-sentinel-mcp.vercel.app/paper.html">
+  <link rel="icon" href="./assets/mark.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400..800&family=DM+Sans:opsz,wght@9..40,400..700&family=IBM+Plex+Mono:wght@400;500;600&family=Source+Serif+4:opsz,wght@8..60,400..700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./assets/site.css">
+  <link rel="stylesheet" href="./assets/paper.css">
+  <script src="./assets/sha3.js" defer></script>
+  <script src="./assets/site.js" defer></script>
+</head>
+<body class="paper-body">
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="scroll-progress" aria-hidden="true"></div>
+    <a class="brand" href="./index.html" aria-label="q-sentinel home">
+      <svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="7" fill="#151517"/><path d="M5.5 16h5.2l2.5-6 3.8 12 2.5-6h7" stroke="#c7c1ff" stroke-width="2.2" stroke-linecap="square"/></svg>
+      q-sentinel
+    </a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="./index.html">Overview</a>
+      <a href="./index.html#tamper">Console</a>
+      <a href="./index.html#tracer">Tracer</a>
+      <a href="./index.html#labs">Labs</a>
+      <a href="./q-sentinel-paper.pdf" target="_blank" rel="noopener">PDF ↓</a>
+      <a class="nav-gh" href="https://github.com/nirbhontop/q-sentinel">GitHub ↗</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <article id="research" class="paper" aria-labelledby="paper-title">
+      <div class="article-grid">
+        <aside class="paper-rail">
+          <div class="rail-inner">
+            <div class="rail-side">
+              <span class="rail-label">Paper · QS-05</span>
+              <a class="reader-pdf" href="./q-sentinel-paper.pdf" target="_blank" rel="noopener">PDF ↓</a>
+              <button type="button" class="contents-toggle" aria-controls="contents" aria-expanded="false">Contents</button>
+            </div>
+            <nav id="contents" aria-label="Paper contents">
+              <a href="#abstract">Abstract</a>
+              <a href="#introduction">01 Introduction</a>
+              <a href="#threat-model">02 Threat model</a>
+              <a href="#envelope">03 Envelope v2</a>
+              <a href="#architecture">04 Architecture</a>
+              <a class="sub" href="#policy">Policy &amp; revocation</a>
+              <a class="sub" href="#strict-parse">Strict JSON-RPC parse</a>
+              <a class="sub" href="#authorization">Authorization</a>
+              <a href="#replay">05 Replay protection</a>
+              <a href="#transport">06 Transport &amp; audit</a>
+              <a class="sub" href="#audit">Audit hash chain</a>
+              <a href="#implementation">07 Implementation</a>
+              <a href="#evaluation">08 Evaluation</a>
+              <a class="sub" href="#verification">Verification results</a>
+              <a class="sub" href="#performance">Performance</a>
+              <a class="sub" href="#findings">Security record</a>
+              <a href="#limits">09 Limits</a>
+              <a href="#related">10 Related work</a>
+              <a href="#conclusion">11 Conclusion</a>
+              <a href="#references">References</a>
+              <a href="#appendix">Appendix</a>
+            </nav>
+          </div>
+        </aside>
+
+        <div class="manuscript">
+          <header class="paper-head">
+            <div class="paper-meta-row">
+              <span>QS-05</span>
+              <span>Preprint</span>
+              <span>v0.5.0 · commit a141dd1</span>
+              <span>26 December 2026</span>
+            </div>
+            <h2 id="paper-title">Fail-closed enforcement for signed MCP JSON-RPC traffic with q-sentinel</h2>
+            <p class="paper-subtitle">Envelope v2, strict parsing, durable replay protection, and an audited gate for agent tool calls</p>
+            <div class="paper-byline">
+              <address>
+                <a href="https://github.com/nirbhontop">Nirbhaya Shiwakoti</a><br>
+                <span>q-sentinel project · Nepal</span><br>
+                <a href="https://github.com/nirbhontop/q-sentinel">github.com/nirbhontop/q-sentinel</a>
+              </address>
+              <dl class="paper-specs">
+                <div><dt>Host</dt><dd>Windows 11 x86_64 · Intel Core i7-13650HX · 16 GiB RAM</dd></div>
+                <div><dt>Toolchain</dt><dd>rustc 1.100.1 (20ddd0171 2026-11-25) · cargo 1.100.1</dd></div>
+                <div><dt>Evidence</dt><dd>scripts/verify.sh log, 26 Dec 2026 05:15:21 UTC · tree bb1a43a</dd></div>
+              </dl>
+            </div>
+          </header>
+
+          <!-- ============================== ABSTRACT ============================== -->
+          <section id="abstract">
+            <h3><span class="sec-num">00</span> Abstract</h3>
+            <div class="abstract">
+              <p>An MCP agent can be prompt-injected or compromised, yet its requests still reach tools that act on files, databases, and external services. Transport encryption authenticates the server; it does not bind an HTTP request to a method, path, query, exact body, tool name, and single use. q-sentinel is a local Rust proxy that enforces those properties on MCP JSON-RPC traffic. It loads one immutable policy at startup, verifies a detached ML-DSA-65 signature over a canonical envelope v2 message, rejects revoked or unlisted keys, narrows authorization per identity and per tool, persists accepted nonces in a bounded write-ahead log before forwarding, audits every rejection in an fsynced SHA3-256 hash chain, and requires TLS 1.3 with <code>X25519MLKEM768</code> on new upstream connections. Ambiguous upstream sends are never retried.</p>
+              <p>This paper documents the v0.5.0 design, its proof obligations, and a dated verification report. On the Windows 11 host used here (Intel Core i7-13650HX, 16 GiB RAM, Rust 1.100.1), <code>cargo fmt --check</code> and strict all-target Clippy exited 0, and the test suite passed 164 tests with zero failures (104 library and 60 live-socket tests; one timing test ignored). Three Unix/Linux-only tests were not compiled on Windows and are not claimed. Release-mode tests repeated the 164 passes. Four coverage-guided fuzz targets ran 60 seconds each on the same day, executing 1,301,083 inputs with no crash. Warm ML-DSA-65 verification took a median 62.5 µs/op over five release runs of 200 operations. Across five loopback latency runs of 1,000 pre-signed requests per path, the median of p50 latencies was 107 µs direct to upstream, 498 µs through the proxy with in-memory replay, 946 µs through the proxy with an fsynced replay WAL, 795 µs for an audited bad-signature rejection, and 544 µs for an audited missing-header rejection. <code>cargo audit</code> reported no vulnerabilities and one unmaintained-dependency warning (<code>rustls-pemfile</code> 2.2.0). The evidence supports narrow, tested claims about the implemented paths; it does not establish that the cryptographic dependencies are independently audited, that Windows matches Unix durability semantics, or that any deployment is free of unobserved failures.</p>
+            </div>
+          </section>
+
+          <!-- ============================== 1 INTRODUCTION ============================== -->
+          <section id="introduction">
+            <h3><span class="sec-num">01</span> Introduction</h3>
+            <p>Model Context Protocol (MCP) connects an LLM host to external tools, resources, and prompts through JSON-RPC 2.0 [<a href="#ref-mcp">9</a>]. A single <code>tools/call</code> may execute a shell command, edit a record, or read a private file. The agent making that call can be steered by untrusted text in a document, web page, or tool result. If the agent is compromised or prompt-injected, the upstream server cannot tell an intended call from an injected one merely because it arrived over TLS.</p>
+            <p>Bearer tokens and network location do not bind a request to its semantic target. A token that authorizes one request can often authorize another; a reverse proxy may check a path but not the method, tool name, or exact bytes; a timeout after <code>send</code> leaves the client unsure whether a side effect happened. Two more failure classes sit inside the request-processing stack. First, JSON parsers disagree about duplicate object keys: a last-wins parser and a first-wins parser can authorize and execute different requests from the same bytes [<a href="#ref-json">7</a>]. Second, replay protection that lives only in memory or that trusts the local clock can be reopened by a restart or a forward clock jump.</p>
+            <p>q-sentinel addresses these problems as a fail-closed local enforcement point. It sits on loopback between an MCP client and one upstream MCP server. It does not try to be a general TLS terminator, an authentication gateway for all client protocols, or a remote-attestation system. Instead it enforces a small set of properties that compose into an accountable decision: a policy is fixed before traffic arrives, a request's signed fields must match the bytes that would be forwarded, a nonce is durable before acceptance, authorization is default-deny, every rejection is recorded, and transport and resource limits bound what can reach the upstream.</p>
+            <p>The design follows the principle that security mechanisms should fail safe and mediate every access [<a href="#ref-saltzer">1</a>]. The implementation uses Rust 2021, forbids <code>unsafe</code> at both crate roots, and keeps cryptographic primitives in reviewed-purpose crates: ML-DSA-65 through <code>ml-dsa</code> 0.1.3 (FIPS 204 [<a href="#ref-fips204">3</a>]), SHA3-256 through <code>sha3</code> 0.10 (FIPS 202 [<a href="#ref-fips202">2</a>]), and TLS 1.3 with hybrid key exchange through <code>rustls</code> 0.23 and <code>aws-lc-rs</code> [<a href="#ref-tls13">5</a>, <a href="#ref-rfc10024">6</a>]. This is an implementation and verification report, not a proof of those dependencies.</p>
+
+            <h4>Contributions</h4>
+            <ul>
+              <li><strong>Envelope v2 binding.</strong> A detached ML-DSA-65 signature covers method, path, query, content type, timestamp, nonce, and SHA3-256 of the exact body bytes. Each field is bounded and canonicalized, with no fallback to envelope v1.</li>
+              <li><strong>Immutable policy and default-deny authorization.</strong> Policy is parsed once with unknown keys rejected. Revocation beats every allowlist. Each <code>[[identity]]</code> narrows global methods and tools, and <code>tools/call</code> is default-deny per tool in secure mode. Secure mode is the default when <code>deployment_mode</code> is omitted.</li>
+              <li><strong>One strict parse.</strong> Authorization uses a strict JSON-RPC 2.0 parser that rejects duplicate keys at any depth after escape decoding; the forwarded bytes are the exact parsed bytes. This removes the parser-differential class between authorization and upstream execution.</li>
+              <li><strong>Durable, bounded replay protection.</strong> Nonces are retained through their last fresh second, persisted to an exclusively locked write-ahead log, and fsynced before acceptance. A persisted clock high-water mark prevents a forward clock jump followed by a correction from reopening forgotten nonces. Cache exhaustion refuses new requests rather than evicting live evidence.</li>
+              <li><strong>Fail-closed evidence and transport.</strong> Every rejection is an fsynced SHA3-256 hash-chained line; audit write failure answers <code>503</code> by default. New upstream connections must negotiate <code>X25519MLKEM768</code>, a failed send is never retried, and streaming responses are bounded by byte, idle, lifetime, send-timeout, and global limits.</li>
+              <li><strong>Measured verification.</strong> A reproducible Windows run covers 164 passing tests, release tests, 244 aggregate fuzz-seconds (1,301,083 inputs), microbenchmarks, loopback latency, a dependency audit, and an end-to-end smoke run that exercised the real binary and audit chain. The paper separates measured results from unverified residuals.</li>
+            </ul>
+          </section>
+
+          <!-- ============================== 2 THREAT MODEL ============================== -->
+          <section id="threat-model">
+            <h3><span class="sec-num">02</span> Threat model and scope</h3>
+            <p>q-sentinel enforces policy on requests routed through it. Its trust boundaries are deliberate, and the guarantees below are stated only inside them. Table 1 summarizes the adversary classes and the controlling mechanisms; the repository threat model [<a href="#ref-repo">13</a>] records the full dispositions.</p>
+
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="Adversaries and controls">
+                  <thead><tr><th scope="col">Adversary</th><th scope="col">Capability</th><th scope="col">Controls in q-sentinel</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">A1 · Prompt-injected or compromised client</th><td data-label="Capability">Controls method, path, query, headers, body, timing, connections; can replay captured requests.</td><td data-label="Controls">Exact method POST and path allowlist; header/override rejection; envelope v2 signature; key policy; timestamp window; durable nonce store; per-identity method/tool authorization; body and stream bounds.</td></tr>
+                    <tr><th scope="row">A2 · Network attacker, client side</th><td data-label="Capability">Observes or modifies plain HTTP between client and proxy when the listener is remote.</td><td data-label="Controls"><strong>None.</strong> The listener is plain HTTP and does not terminate client TLS. Remote listen requires an explicit flag plus an external authenticating TLS terminator.</td></tr>
+                    <tr><th scope="row">A3 · Network attacker, upstream side</th><td data-label="Capability">Intercepts, modifies, or downgrades the upstream connection.</td><td data-label="Controls">TLS 1.3 only; Mozilla roots plus optional CA bundle; <code>X25519MLKEM768</code> required unless explicitly disabled; group checked before any HTTP byte; pooled connections re-checked.</td></tr>
+                    <tr><th scope="row">A4 · Malicious upstream</th><td data-label="Capability">Returns arbitrary headers, bodies, streams, redirects, or stalls.</td><td data-label="Controls">Hop-by-hop and <code>Connection</code>-nominated response headers stripped; <code>Content-Length</code> re-framed; duplicate <code>Set-Cookie</code> preserved; response and stream caps; no pooling of partially consumed streams.</td></tr>
+                    <tr><th scope="row">A5 · Local file attacker</th><td data-label="Capability">Reads or modifies policy, key seed, replay state, or audit log; tries to run a second writer.</td><td data-label="Controls">Exclusive locks on replay state and audit log; replay append fsynced before acceptance; hash chain detects interior changes; external anchor detects a full rewrite; <code>0600</code> seed on Unix; policy writability checked in secure mode on Unix. Host or seed compromise is not mitigated.</td></tr>
+                    <tr><th scope="row">A6 · Resource-exhaustion attacker</th><td data-label="Capability">Opens many requests or streams; sends oversized headers/body; reads slowly or stalls.</td><td data-label="Controls">64 KiB header ceiling; 64 MiB body ceiling with per-policy precheck and streamed cap; bounded replay cache; concurrency and stream semaphores; stream byte, idle, lifetime, and send timeouts; bounded idle pool.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 1.</strong> Threat classes and the mechanisms that bound them. The client-to-proxy hop is intentionally not confidentiality-protected; q-sentinel authenticates signed fields and enforces policy, not the transport from the client.</figcaption>
+            </figure>
+
+            <h4>Trusted inputs and non-goals</h4>
+            <p>The host, operator account, policy file, and private seed file are trusted inputs. An attacker who can edit the policy or read the seed has already defeated the local trust root. The policy is loaded once at startup; there is no runtime setter, admin endpoint, or header override. Rotation and revocation require editing the policy and restarting, or rotating a key and revoking the old fingerprint.</p>
+            <p>Out of scope: TLS termination for clients, client authentication at the transport layer, remote attestation of the upstream or of the proxy binary, HTTP/2 and HTTP/3 upstream behavior, tool-argument or resource-URI authorization, a keystore or HSM, full-file audit rewrite resistance without an anchor, FIPS certification of the whole system, and supply-chain compromise of crates, toolchain, or build host. Response bodies are not signed by q-sentinel; they are protected by the upstream TLS session only. Successfully forwarded requests are not audited, by design; only rejections and stream aborts are.</p>
+
+            <h4>Security invariants</h4>
+            <ol>
+              <li>The bytes signed are the bytes forwarded: method, path, query, content type, timestamp, nonce, and body digest all correspond to the wire request, and the body is re-framed from the verified buffer.</li>
+              <li>No request is forwarded unless its signature and policy checks pass, its strict JSON-RPC parse authorizes its method and tool, and its nonce is durably recorded when replay persistence is configured.</li>
+              <li>A failed upstream send is never retried; the response is <code>502</code> with detail <code>send_ambiguous</code>.</li>
+              <li>No upstream HTTP byte is written before the TLS group check passes on a new connection.</li>
+              <li>Every rejection is appended to the hash-chained audit log and synced before the response, unless the write fails under development mode, in which case the failure is still reported and counted.</li>
+              <li>Every untrusted length is capped before allocation: header block, body, envelope fields, stream bytes, audit detail, and state-file lines. A clock before the Unix epoch is an error, never timestamp zero.</li>
+            </ol>
+          </section>
+
+          <!-- ============================== 3 ENVELOPE ============================== -->
+          <section id="envelope">
+            <h3><span class="sec-num">03</span> Envelope v2 and request binding</h3>
+            <p>A signature over a request body alone does not stop a signed call from being re-targeted to another route or replayed under a different timestamp. q-sentinel therefore defines envelope v2 as a canonical byte encoding of the request as it will be forwarded. The signer sends five headers; any missing, duplicated, malformed, or non-canonical header is rejected before signature verification, and version 1 has no downgrade path.</p>
+
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="Envelope v2 headers">
+                  <thead><tr><th scope="col">Header</th><th scope="col">Value</th><th scope="col">Constraint</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row"><code>X-QSentinel-Version</code></th><td data-label="Value">literal <code>2</code></td><td data-label="Constraint">exactly once; any other value is <code>envelope_version_unsupported</code></td></tr>
+                    <tr><th scope="row"><code>X-QSentinel-Sig</code></th><td data-label="Value">hex of 3,309-byte ML-DSA-65 signature</td><td data-label="Constraint">exactly 6,618 hex characters; length checked before decoding</td></tr>
+                    <tr><th scope="row"><code>X-QSentinel-PubKey</code></th><td data-label="Value">hex of 1,952-byte verifying key</td><td data-label="Constraint">exactly 3,904 hex characters; length checked before decoding</td></tr>
+                    <tr><th scope="row"><code>X-QSentinel-Timestamp</code></th><td data-label="Value">canonical decimal Unix seconds</td><td data-label="Constraint">canonical decimal <code>u64</code>: no leading zeros, sign, or whitespace; parse and re-render must match</td></tr>
+                    <tr><th scope="row"><code>X-QSentinel-Nonce</code></th><td data-label="Value">32 lowercase hex characters</td><td data-label="Constraint">16 random bytes; uppercase hex is rejected on the wire rather than normalized</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 2.</strong> Envelope v2 wire headers. ML-DSA-65 sizes follow FIPS 204 [<a href="#ref-fips204">3</a>]; a signature from another ML-DSA parameter set (for example ML-DSA-44 or ML-DSA-87) fails the length check.</figcaption>
+            </figure>
+
+            <h4>Canonical message</h4>
+            <p>The signed message is a domain-separated concatenation of seven length-prefixed fields, where <code>LP(x) = u32_be(|x|) || x</code>:</p>
+            <div class="equation">
+              <span><code>M = "q-sentinel-envelope-v2\n" || LP(method) || LP(path) || LP(query) || LP(content_type) || LP(timestamp) || LP(nonce) || LP(SHA3-256(body))</code></span>
+              <small>(1)</small>
+            </div>
+            <p>The domain tag is 23 ASCII bytes and is not length-prefixed. The body digest is the raw 32-byte SHA3-256 digest, not its hex spelling. The timestamp field is the canonical decimal rendering of the parsed integer, and the nonce field is 16 raw bytes obtained by decoding the 32 hex characters. Length prefixes make every boundary unambiguous even when a field is empty or contains bytes resembling a separator.</p>
+
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="Envelope field canonicalization">
+                  <thead><tr><th scope="col">Field</th><th scope="col">Canonicalization / bound</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">method</th><td data-label="Rule">ASCII-uppercased; non-empty; at most 16 bytes; every resulting byte must be <code>A</code>–<code>Z</code>. <code>post</code>, <code>POST</code>, and <code>PoSt</code> canonicalize to <code>POST</code>.</td></tr>
+                    <tr><th scope="row">path</th><td data-label="Rule">Starts with <code>/</code>; at most 2,048 bytes; no <code>?</code>, <code>#</code>, or ASCII control bytes. Percent-encoding is signed as transmitted, not decoded.</td></tr>
+                    <tr><th scope="row">query</th><td data-label="Rule">Exact query without leading <code>?</code>; at most 4,096 bytes; no <code>#</code> or control bytes. Empty string is valid and distinct from any non-empty query.</td></tr>
+                    <tr><th scope="row">content_type</th><td data-label="Rule">Exact single <code>Content-Type</code> header value; 1–256 bytes; printable ASCII only. Parameters such as <code>; charset=utf-8</code> are part of the signed value.</td></tr>
+                    <tr><th scope="row">timestamp</th><td data-label="Rule">Decimal <code>u64</code> Unix seconds. The verifier parses and re-renders the value; any difference (<code>01700000000</code>, <code>+1700000000</code>, whitespace) is malformed.</td></tr>
+                    <tr><th scope="row">nonce</th><td data-label="Rule">Exactly 16 bytes, encoded as 32 lowercase hex characters on the wire.</td></tr>
+                    <tr><th scope="row">body</th><td data-label="Rule">Exact bytes read after bounded framing checks. No JSON reserialization, whitespace normalization, or decompression. Body digest is <code>SHA3-256(body)</code> per FIPS 202 [<a href="#ref-fips202">2</a>].</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 3.</strong> Field rules implemented in <code>src/crypto/envelope.rs</code> and <code>src/proxy/enforce.rs</code>. Canonicalization is applied identically by the signer and verifier; the verifier rebuilds the message from the actual received request.</figcaption>
+            </figure>
+
+            <h4>Worked example</h4>
+            <p>For <code>POST /mcp</code> with empty query, <code>application/json</code>, timestamp <code>1700000000</code>, nonce <code>00112233445566778899aabbccddeeff</code>, and the body <code>{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{}}}</code>, the body digest is <code>72baf52d7ce57bd42d3f464fbde9f8b8d8c62038ea2041bed51ee1957a4f0546</code>. The canonical message is 149 bytes (23 domain + 7×4 length prefixes + 98 field bytes):</p>
+            <pre class="code-block"><code>712d73656e74696e656c2d656e76656c6f70652d76320a   <span class="c"># 23-byte domain</span>
+00000004 504f5354                                   <span class="c"># method: POST</span>
+00000004 2f6d6370                                   <span class="c"># path: /mcp</span>
+00000000                                            <span class="c"># query: empty</span>
+00000010 6170706c69636174696f6e2f6a736f6e             <span class="c"># application/json</span>
+0000000a 31373030303030303030                       <span class="c"># 1700000000</span>
+00000020 3030313132323333343435353636373738383939616162626363646465656666
+00000020 72baf52d7ce57bd42d3f464fbde9f8b8d8c62038ea2041bed51ee1957a4f0546</code></pre>
+            <p>ML-DSA-65 signing is randomized, so there is no single expected signature. Any correct implementation produces a signature over exactly these bytes, and a signature over any different byte string fails. The repository specification records this vector in <code>docs/ENVELOPE-V2.md</code>.</p>
+
+            <figure class="lab-figure" id="envelope-explorer">
+              <div class="lab" id="envelope-lab">
+                <div class="lab-head">
+                  <strong>Figure 1 · Envelope v2 explorer</strong>
+                  <span class="pill ok" id="env-status">valid canonical message</span>
+                </div>
+                <div class="lab-body">
+                  <div class="preset-row" role="group" aria-label="Preset envelope examples">
+                    <button type="button" data-env-preset="docs">Worked example</button>
+                    <button type="button" data-env-preset="retarget">Query change</button>
+                    <button type="button" data-env-preset="uppercase">Uppercase nonce</button>
+                    <button type="button" data-env-preset="badts">Leading-zero timestamp</button>
+                    <button type="button" data-env-preset="badpath">Path containing query</button>
+                  </div>
+                  <div class="lab-grid">
+                    <div>
+                      <div class="field-grid">
+                        <div class="field">
+                          <label for="env-method">method</label>
+                          <input id="env-method" type="text" value="POST" spellcheck="false" autocomplete="off">
+                          <span class="field-error" id="env-error-method"></span>
+                        </div>
+                        <div class="field">
+                          <label for="env-path">path</label>
+                          <input id="env-path" type="text" value="/mcp" spellcheck="false" autocomplete="off">
+                          <span class="field-error" id="env-error-path"></span>
+                        </div>
+                        <div class="field">
+                          <label for="env-query">query (no leading ?)</label>
+                          <input id="env-query" type="text" value="" spellcheck="false" autocomplete="off">
+                          <span class="field-error" id="env-error-query"></span>
+                        </div>
+                        <div class="field">
+                          <label for="env-ct">content-type</label>
+                          <input id="env-ct" type="text" value="application/json" spellcheck="false" autocomplete="off">
+                          <span class="field-error" id="env-error-ct"></span>
+                        </div>
+                        <div class="field">
+                          <label for="env-timestamp">timestamp (u64 seconds)</label>
+                          <input id="env-timestamp" type="text" value="1700000000" spellcheck="false" autocomplete="off">
+                          <span class="field-error" id="env-error-timestamp"></span>
+                        </div>
+                        <div class="field">
+                          <label for="env-nonce">nonce (32 hex chars)</label>
+                          <input id="env-nonce" type="text" value="00112233445566778899aabbccddeeff" spellcheck="false" autocomplete="off">
+                          <span class="field-error" id="env-error-nonce"></span>
+                        </div>
+                        <div class="field full">
+                          <label for="env-body">body (exact UTF-8 bytes)</label>
+                          <textarea id="env-body" spellcheck="false">{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{}}}</textarea>
+                        </div>
+                      </div>
+                    </div>
+                    <div>
+                      <div class="env-output">
+                        <div class="out-row"><span>method bytes</span><code id="env-len-method">4 B</code></div>
+                        <div class="out-row"><span>path bytes</span><code id="env-len-path">4 B</code></div>
+                        <div class="out-row"><span>query bytes</span><code id="env-len-query">0 B</code></div>
+                        <div class="out-row"><span>content-type bytes</span><code id="env-len-ct">16 B</code></div>
+                        <div class="out-row"><span>timestamp bytes</span><code id="env-len-timestamp">10 B</code></div>
+                        <div class="out-row"><span>nonce bytes</span><code id="env-len-nonce">32 B</code></div>
+                        <div class="out-row"><span>body digest bytes</span><code id="env-len-digest">32 B</code></div>
+                        <div class="out-row"><span>body SHA3-256</span><code id="env-digest">72baf52d7ce57bd42d3f464fbde9f8b8d8c62038ea2041bed51ee1957a4f0546</code></div>
+                        <div class="out-row"><span>canonical timestamp</span><code id="env-ts-out">1700000000</code></div>
+                        <div class="out-row"><span>canonical nonce</span><code id="env-nonce-out">00112233445566778899aabbccddeeff</code></div>
+                        <div class="out-row total"><span>canonical message</span><code id="env-total">149 bytes = 23 domain + 28 length prefixes + 98 field bytes</code></div>
+                        <div class="out-row"><span id="env-nonce-note"></span></div>
+                      </div>
+                      <div class="hex-view" id="env-hex" aria-live="polite"><span class="hx-domain">712d73656e74696e656c2d656e76656c6f70652d76320a</span>  <span class="hx-len">← 23-byte domain "q-sentinel-envelope-v2\n"</span>
+<span class="hx-len">00000004</span> 504f5354  ← method (4 B)
+<span class="hx-len">00000004</span> 2f6d6370  ← path (4 B)
+<span class="hx-len">00000000</span>   ← query (0 B)
+<span class="hx-len">00000010</span> 6170706c69636174696f6e2f6a736f6e  ← content-type (16 B)
+<span class="hx-len">0000000a</span> 31373030303030303030  ← timestamp (10 B)
+<span class="hx-len">00000020</span> 3030313132323333343435353636373738383939616162626363646465656666  ← nonce (32 B)
+<span class="hx-len">00000020</span> <span class="hx-digest">72baf52d7ce57bd42d3f464fbde9f8b8d8c62038ea2041bed51ee1957a4f0546</span>  ← body_digest (32 B)</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <figcaption><strong>Figure 1.</strong> Live envelope explorer. Field validation, canonical framing, and SHA3-256 run in JavaScript in the browser; they mirror <code>envelope_message</code> in <code>src/crypto/envelope.rs</code>. ML-DSA-65 signing and verification are not performed in JavaScript; the Rust proxy performs them. Uppercase nonce hex is accepted and canonicalized by the message builder, but the wire header must already be lowercase, so the HTTP verifier rejects an uppercase nonce before this point.</figcaption>
+            </figure>
+
+            <p>Three properties follow from this encoding. Length prefixes remove separator ambiguity, so a query containing newline-like bytes cannot shift field boundaries. Exact-once header extraction removes duplicate-header ambiguity: the proxy counts values and never chooses "the last one". And the verified body is buffered and re-framed for the upstream, never forwarding client framing headers; the digest therefore covers the exact bytes the upstream receives.</p>
+          </section>
+
+          <!-- ============================== 4 ARCHITECTURE ============================== -->
+          <section id="architecture">
+            <h3><span class="sec-num">04</span> Architecture</h3>
+            <p>q-sentinel is one Rust binary with six subcommands and one request path. A client signs the request it is about to send and posts it to the local listener. The proxy checks the request against a policy fixed at startup, verifies the signature, persists the nonce, parses and authorizes the JSON-RPC body, and only then opens or reuses an upstream connection. Figure 2 shows the order; Table 4 names the sixteen gates, their first-failure responses, and the code that enforces each one.</p>
+
+            <figure>
+              <div class="arch-figure">
+                <svg viewBox="0 0 960 408" role="img" aria-label="q-sentinel request lifecycle: a signed request passes through four grouped gate stages, reading an immutable policy, a replay write-ahead log and an audit hash chain, then an upstream TLS 1.3 connection and response relay." xmlns="http://www.w3.org/2000/svg" font-family="'JetBrains Mono', Consolas, monospace">
+                  <defs>
+                    <marker id="arch-arrow" viewBox="0 0 8 6" refX="7" refY="3" markerWidth="7" markerHeight="6" orient="auto-start-reverse">
+                      <path d="M0 0 L8 3 L0 6 Z" fill="#ff7a4d"/>
+                    </marker>
+                  </defs>
+
+                  <!-- Client -->
+                  <rect x="10" y="124" width="124" height="116" rx="4" fill="#11252e" stroke="#2c4652"/>
+                  <text x="72" y="146" text-anchor="middle" fill="#eef3f5" font-size="12" font-weight="600" font-family="'Space Grotesk', Arial, sans-serif">MCP client</text>
+                  <text x="72" y="170" text-anchor="middle" fill="#9db3bc" font-size="8.6">signed POST /mcp</text>
+                  <text x="72" y="185" text-anchor="middle" fill="#9db3bc" font-size="8.6">5 X-QSentinel headers</text>
+                  <text x="72" y="200" text-anchor="middle" fill="#9db3bc" font-size="8.6">exact body bytes</text>
+                  <text x="72" y="222" text-anchor="middle" fill="#ff9d7a" font-size="8.6">ML-DSA-65 / SHA3-256</text>
+
+                  <line x1="136" y1="182" x2="158" y2="182" stroke="#ff7a4d" stroke-width="1.6" marker-end="url(#arch-arrow)"/>
+
+                  <!-- Proxy container -->
+                  <rect x="160" y="12" width="620" height="384" rx="6" fill="#0e2028" stroke="#3a5966" stroke-dasharray="5 4"/>
+                  <text x="176" y="33" fill="#eef3f5" font-size="11" font-weight="600" font-family="'Space Grotesk', Arial, sans-serif">q-sentinel proxy · single process · loopback by default</text>
+                  <text x="764" y="33" text-anchor="end" fill="#8ba3ac" font-size="8.8">16 ordered gates · first failure wins</text>
+
+                  <!-- Row 1: gates -->
+                  <g>
+                    <rect x="176" y="50" width="134" height="64" rx="3" fill="#11252e" stroke="#2c4652"/>
+                    <text x="186" y="65" fill="#ff9d7a" font-size="8.4">01–04</text>
+                    <text x="186" y="80" fill="#eef3f5" font-size="10.5" font-weight="600" font-family="'Space Grotesk', Arial, sans-serif">Framing gate</text>
+                    <text x="186" y="94" fill="#9db3bc" font-size="8.2">POST · no overrides</text>
+                    <text x="186" y="106" fill="#9db3bc" font-size="8.2">64 KiB headers · framing</text>
+                  </g>
+                  <g>
+                    <rect x="322" y="50" width="134" height="64" rx="3" fill="#11252e" stroke="#2c4652"/>
+                    <text x="332" y="65" fill="#ff9d7a" font-size="8.4">05–07</text>
+                    <text x="332" y="80" fill="#eef3f5" font-size="10.5" font-weight="600" font-family="'Space Grotesk', Arial, sans-serif">Admission gate</text>
+                    <text x="332" y="94" fill="#9db3bc" font-size="8.2">exact allowed_paths</text>
+                    <text x="332" y="106" fill="#9db3bc" font-size="8.2">slot · body cap · complete</text>
+                  </g>
+                  <g>
+                    <rect x="468" y="50" width="134" height="64" rx="3" fill="#11252e" stroke="#2c4652"/>
+                    <text x="478" y="65" fill="#ff9d7a" font-size="8.4">08–11</text>
+                    <text x="478" y="80" fill="#eef3f5" font-size="10.5" font-weight="600" font-family="'Space Grotesk', Arial, sans-serif">Identity gate</text>
+                    <text x="478" y="94" fill="#9db3bc" font-size="8.2">envelope headers · key</text>
+                    <text x="478" y="106" fill="#9db3bc" font-size="8.2">freshness · ML-DSA-65</text>
+                  </g>
+                  <g>
+                    <rect x="614" y="50" width="134" height="64" rx="3" fill="#11252e" stroke="#2c4652"/>
+                    <text x="624" y="65" fill="#ff9d7a" font-size="8.4">12–14</text>
+                    <text x="624" y="80" fill="#eef3f5" font-size="10.5" font-weight="600" font-family="'Space Grotesk', Arial, sans-serif">Decision gate</text>
+                    <text x="624" y="94" fill="#9db3bc" font-size="8.2">durable nonce · media type</text>
+                    <text x="624" y="106" fill="#9db3bc" font-size="8.2">strict JSON-RPC · authz</text>
+                  </g>
+
+                  <!-- Row 2: state and policy -->
+                  <g>
+                    <rect x="176" y="130" width="200" height="74" rx="3" fill="#11252e" stroke="#2c4652"/>
+                    <text x="186" y="147" fill="#eef3f5" font-size="10.5" font-weight="600" font-family="'Space Grotesk', Arial, sans-serif">Policy · loaded once</text>
+                    <text x="186" y="162" fill="#9db3bc" font-size="8.4">secure mode is the default</text>
+                    <text x="186" y="175" fill="#9db3bc" font-size="8.4">revocation beats every allowlist</text>
+                    <text x="186" y="188" fill="#9db3bc" font-size="8.4">identity narrows methods, tools</text>
+                  </g>
+                  <g>
+                    <rect x="388" y="130" width="176" height="74" rx="3" fill="#11252e" stroke="#2c4652"/>
+                    <text x="398" y="147" fill="#eef3f5" font-size="10.5" font-weight="600" font-family="'Space Grotesk', Arial, sans-serif">Replay WAL</text>
+                    <text x="398" y="162" fill="#9db3bc" font-size="8.4">fsync before accept</text>
+                    <text x="398" y="175" fill="#9db3bc" font-size="8.4">exclusive lock · compaction</text>
+                    <text x="398" y="188" fill="#9db3bc" font-size="8.4">clock high-water mark</text>
+                  </g>
+                  <g>
+                    <rect x="576" y="130" width="172" height="74" rx="3" fill="#11252e" stroke="#2c4652"/>
+                    <text x="586" y="147" fill="#eef3f5" font-size="10.5" font-weight="600" font-family="'Space Grotesk', Arial, sans-serif">Audit chain</text>
+                    <text x="586" y="162" fill="#9db3bc" font-size="8.4">SHA3-256 JSONL</text>
+                    <text x="586" y="175" fill="#9db3bc" font-size="8.4">fsync per rejection</text>
+                    <text x="586" y="188" fill="#9db3bc" font-size="8.4">anchor detects full rewrite</text>
+                  </g>
+
+                  <line x1="276" y1="204" x2="276" y2="220" stroke="#35525f"/>
+                  <line x1="466" y1="204" x2="466" y2="220" stroke="#35525f"/>
+                  <line x1="662" y1="204" x2="662" y2="220" stroke="#35525f"/>
+
+                  <!-- Row 3: relay and upstream transport -->
+                  <g>
+                    <rect x="176" y="222" width="280" height="82" rx="3" fill="#11252e" stroke="#2c4652"/>
+                    <text x="186" y="239" fill="#eef3f5" font-size="10.5" font-weight="600" font-family="'Space Grotesk', Arial, sans-serif">Response relay</text>
+                    <text x="186" y="254" fill="#9db3bc" font-size="8.4">hop-by-hop and nominated headers stripped</text>
+                    <text x="186" y="267" fill="#9db3bc" font-size="8.4">Content-Length re-framed · Set-Cookie preserved</text>
+                    <text x="186" y="280" fill="#9db3bc" font-size="8.4">byte · idle · lifetime · slow-client caps</text>
+                    <text x="186" y="293" fill="#9db3bc" font-size="8.4">aborts audited, never pooled</text>
+                  </g>
+                  <g>
+                    <rect x="468" y="222" width="280" height="82" rx="3" fill="#11252e" stroke="#ff7a4d"/>
+                    <text x="478" y="239" fill="#eef3f5" font-size="10.5" font-weight="600" font-family="'Space Grotesk', Arial, sans-serif">Upstream transport</text>
+                    <text x="478" y="254" fill="#9db3bc" font-size="8.4">TLS 1.3 · X25519MLKEM768 required</text>
+                    <text x="478" y="267" fill="#9db3bc" font-size="8.4">group checked before the first HTTP byte</text>
+                    <text x="478" y="280" fill="#9db3bc" font-size="8.4">pooled connections re-checked before reuse</text>
+                    <text x="478" y="293" fill="#ffb79f" font-size="8.4">failed send → 502 send_ambiguous, never retried</text>
+                  </g>
+
+                  <line x1="750" y1="263" x2="808" y2="263" stroke="#ff7a4d" stroke-width="1.6" marker-start="url(#arch-arrow)" marker-end="url(#arch-arrow)"/>
+                  <text x="779" y="252" text-anchor="middle" fill="#ffb79f" font-size="8">HTTP/1.1 over TLS</text>
+
+                  <!-- Upstream -->
+                  <rect x="812" y="204" width="138" height="118" rx="4" fill="#11252e" stroke="#ff7a4d"/>
+                  <text x="881" y="227" text-anchor="middle" fill="#eef3f5" font-size="12" font-weight="600" font-family="'Space Grotesk', Arial, sans-serif">MCP upstream</text>
+                  <text x="881" y="248" text-anchor="middle" fill="#9db3bc" font-size="8.6">TLS 1.3 with</text>
+                  <text x="881" y="262" text-anchor="middle" fill="#9db3bc" font-size="8.6">X25519MLKEM768</text>
+                  <text x="881" y="282" text-anchor="middle" fill="#9db3bc" font-size="8.6">one connection</text>
+                  <text x="881" y="296" text-anchor="middle" fill="#9db3bc" font-size="8.6">per routed request</text>
+
+                  <!-- Footer notes -->
+                  <line x1="176" y1="326" x2="748" y2="326" stroke="#223b46"/>
+                  <text x="176" y="344" fill="#9db3bc" font-size="8.8">Every rejection: audit line appended and fsynced before the response. First failure wins; nothing is forwarded on error.</text>
+                  <text x="176" y="359" fill="#9db3bc" font-size="8.8">Forwarded requests are not audited. /healthz and /metrics answer loopback peers only unless explicitly opened.</text>
+                  <text x="176" y="374" fill="#6f8a95" font-size="8.8">Policy is read once at startup. No request header, JSON-RPC field or upstream response can change it.</text>
+                </svg>
+              </div>
+              <figcaption><strong>Figure 2.</strong> Request lifecycle and trust boundaries. Requests reach the upstream only through gates 1–16. The policy is immutable after load; replay and audit state are persisted before a decision is acknowledged. Streaming responses cannot be converted into error statuses once started, so budget violations cut the stream and append a <code>stream_aborted</code> audit entry.</figcaption>
+            </figure>
+
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="Sixteen verification gates">
+                  <thead><tr><th scope="col"># · Gate</th><th scope="col">First-failure response</th><th scope="col">Enforcing code</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">01 · Method is <code>POST</code></th><td data-label="Response"><code>405 method_not_allowed</code></td><td data-label="Code"><code>src/proxy/handler.rs</code></td></tr>
+                    <tr><th scope="row">02 · No policy-override header</th><td data-label="Response"><code>403 policy_override_attempt</code></td><td data-label="Code"><code>src/policy/eval.rs</code> (<code>find_policy_override</code>), <code>handler.rs</code></td></tr>
+                    <tr><th scope="row">03 · Header block ≤ 64 KiB</th><td data-label="Response"><code>431 request_headers_rejected</code></td><td data-label="Code"><code>src/proxy/handler.rs</code></td></tr>
+                    <tr><th scope="row">04 · HTTP/1.1 framing and origin-form target valid</th><td data-label="Response"><code>400 request_framing_rejected</code></td><td data-label="Code"><code>src/proxy/framing.rs</code></td></tr>
+                    <tr><th scope="row">05 · Path ∈ <code>allowed_paths</code></th><td data-label="Response"><code>403 path_not_allowed</code></td><td data-label="Code"><code>src/proxy/handler.rs</code></td></tr>
+                    <tr><th scope="row">06 · Concurrency slot acquired</th><td data-label="Response"><code>429 concurrency_limit</code></td><td data-label="Code"><code>src/proxy/handler.rs</code> (semaphore)</td></tr>
+                    <tr><th scope="row">07 · Body ≤ <code>max_body_bytes</code> and complete</th><td data-label="Response"><code>413 request_body_rejected</code> (<code>400</code> if incomplete)</td><td data-label="Code"><code>src/proxy/handler.rs</code></td></tr>
+                    <tr><th scope="row">08 · Envelope headers present, single, canonical, version 2</th><td data-label="Response"><code>403 envelope_headers_missing</code> / <code>envelope_headers_malformed</code> / <code>envelope_version_unsupported</code></td><td data-label="Code"><code>src/proxy/enforce.rs</code> (<code>verify_envelope</code>)</td></tr>
+                    <tr><th scope="row">09 · Key not revoked, then trusted</th><td data-label="Response"><code>403 revoked_key</code> / <code>key_not_allowed</code></td><td data-label="Code"><code>src/policy/eval.rs</code> (<code>is_key_allowed</code>)</td></tr>
+                    <tr><th scope="row">10 · Timestamp within window and above high-water bound</th><td data-label="Response"><code>403 timestamp_out_of_window</code>; <code>503 clock_unavailable</code> before the epoch</td><td data-label="Code"><code>src/proxy/enforce.rs</code>, <code>src/crypto/replay/mod.rs</code> (<code>timestamp_is_fresh</code>)</td></tr>
+                    <tr><th scope="row">11 · ML-DSA-65 signature over the canonical message</th><td data-label="Response"><code>403 envelope_signature_invalid</code></td><td data-label="Code"><code>src/crypto/sig.rs</code>, <code>src/proxy/enforce.rs</code></td></tr>
+                    <tr><th scope="row">12 · Nonce unique and durable</th><td data-label="Response"><code>403 nonce_replay</code>; <code>503 replay_state_error</code> on persistence failure</td><td data-label="Code"><code>src/crypto/replay/</code> (<code>record_nonce</code>)</td></tr>
+                    <tr><th scope="row">13 · Exactly one JSON content type</th><td data-label="Response"><code>415 content_type_rejected</code></td><td data-label="Code"><code>src/proxy/handler.rs</code>, <code>enforce.rs</code> (<code>is_json_content_type</code>)</td></tr>
+                    <tr><th scope="row">14 · Strict JSON-RPC parse, then identity / method / tool authorization</th><td data-label="Response"><code>403 jsonrpc_method_denied</code> / <code>jsonrpc_tool_denied</code></td><td data-label="Code"><code>src/jsonrpc.rs</code> (<code>parse_request</code>), <code>src/policy/eval.rs</code> (<code>authorize</code>)</td></tr>
+                    <tr><th scope="row">15 · Upstream TLS 1.3 with <code>X25519MLKEM768</code></th><td data-label="Response"><code>502 tls_downgrade_blocked</code></td><td data-label="Code"><code>src/proxy/upstream/tls.rs</code></td></tr>
+                    <tr><th scope="row">16 · Forward and relay; no retry after an ambiguous send</th><td data-label="Response"><code>502 upstream_error</code> (<code>send_ambiguous</code>); stream aborts audited</td><td data-label="Code"><code>src/proxy/handler.rs</code>, <code>src/proxy/upstream/stream.rs</code></td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 4.</strong> The sixteen ordered gates, the first failure each produces, and the module that enforces it. Gates 1–13 are specified in <code>docs/ENVELOPE-V2.md</code> §4 and the remaining two decisions (media type, strict parse and authorization) in <code>docs/AUTHORIZATION.md</code>; the numbering follows the handler order used by this site's pipeline tracer. Tests at the HTTP level confirm that the mock upstream receives no request after any rejection; no test observes TCP connects directly.</figcaption>
+            </figure>
+
+            <p>Two layout choices matter for the guarantees. Every gate runs before <code>forward</code> opens or reuses an upstream connection, and expensive work (signature verification and body buffering) runs only while holding a concurrency permit from gate 6. State is guarded where it is written: policy is read once into an immutable structure, while the replay log and audit log each hold an exclusive file lock for the process lifetime, so a second proxy fails to start rather than racing a writer [<a href="#ref-repo">13</a>].</p>
+
+            <h4 id="policy">4.1 · Policy and revocation</h4>
+            <p>The policy is a TOML document with <code>schema_version = 1</code>, parsed once at startup with unknown keys rejected. No request header, JSON-RPC member, environment change, or admin route mutates it at runtime; applying an edit means restarting the proxy. That trades operational convenience for a small, reviewable decision surface: there is no setter to protect.</p>
+            <p>When <code>deployment_mode</code> is omitted it defaults to <code>secure</code> (F38; a breaking change in v0.4.x). Secure mode refuses to start unless <code>require_ml_dsa = true</code>, at least one key is trusted (through <code>allowed_key_sha3</code> or an <code>[[identity]]</code> table), <code>replay_state_path</code> is set, <code>allow_classical_fallback = false</code>, and <code>audit_fail_closed = true</code>. On Unix it also refuses a policy file writable by group or others (F40); there is no equivalent ACL check on Windows (N6, N11). Development mode exists only when written out explicitly, and relaxes allowlist and persistence requirements for local testing.</p>
+            <p>Key trust follows a fixed order in <code>is_key_allowed</code>. A malformed fingerprint is never allowed. Revocation is checked first: membership in <code>revoked_key_sha3</code> rejects the request with <code>403 revoked_key</code> before either the allowlist or any identity table is consulted, so revocation beats every grant (F37). When a trust set is configured, a key is trusted only if its SHA3-256 fingerprint appears in <code>allowed_key_sha3</code> or in exactly one <code>[[identity]]</code> table. An empty trust set accepts any non-revoked key only in development mode; in secure mode it is a startup error and, defensively, a deny. Fingerprint comparisons use <code>subtle::ConstantTimeEq</code>; no timing test measures that property (§9).</p>
+            <p>Identity tables bind one fingerprint to a name that appears in audit details, an optional <code>allowed_methods</code> list, and an optional <code>allowed_tools</code> list. Validation rejects duplicate names, duplicate fingerprints, unknown table keys such as <code>is_admin = true</code>, empty names, control characters, and any method list that is not a subset of the global <code>allowed_methods</code> (F39). An identity can therefore only narrow what the global policy already allows, never widen it. Request headers named <code>X-Skip-Verify</code> or <code>X-Allow-Classical</code>, and any header beginning <code>X-QSentinel-Override-</code>, produce <code>403 policy_override_attempt</code> at gate 2, before cryptography runs.</p>
+
+            <h4 id="strict-parse">4.2 · Strict JSON-RPC parse</h4>
+            <p>JSON allows an object to repeat a member name [<a href="#ref-json">7</a>], and parsers disagree about which value wins. <code>serde_json</code>, JavaScript's <code>JSON.parse</code>, and Python's <code>json</code> keep the last value; another parser may keep the first or reject the document. If the proxy authorized a body with one parser and the upstream executed it with another, a request such as <code>{"method":"admin/reset","method":"tools/list"}</code> could be authorized as <code>tools/list</code> and run as <code>admin/reset</code> (F35). q-sentinel closes that differential by parsing once, strictly, in <code>src/jsonrpc.rs::parse_request</code>, and forwarding the exact bytes it parsed.</p>
+            <p>Duplicate detection runs at every depth after escape decoding, so <code>"meth\u006fd"</code> collides with <code>"method"</code>. The parser also requires exactly one envelope shape: no batches, no extra top-level members, <code>jsonrpc</code> exactly <code>"2.0"</code>, a string <code>method</code>, a scalar-or-null <code>id</code>, and object-or-array <code>params</code>. Any violation produces <code>403 jsonrpc_method_denied</code> with a machine-readable <code>reason</code> (Table 5). Separately, gate 13 requires exactly one <code>Content-Type</code> header equal to <code>application/json</code> with an optional <code>charset=utf-8</code>; any other media type, charset, or a second <code>Content-Type</code> header answers <code>415 content_type_rejected</code>, because every <code>Content-Type</code> value would otherwise be forwarded (F36).</p>
+
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="Strict JSON-RPC parse rejection reasons">
+                  <thead><tr><th scope="col">Condition in the request body</th><th scope="col"><code>reason</code> in audit <code>detail</code></th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">Repeated object key at any depth, compared after escape decoding</th><td data-label="reason"><code>duplicate_key</code> with the decoded key</td></tr>
+                    <tr><th scope="row">Not JSON, invalid UTF-8, lone surrogate, byte-order mark, trailing data, or nesting deeper than 128</th><td data-label="reason"><code>body_not_json</code></td></tr>
+                    <tr><th scope="row">Top-level JSON array (a batch)</th><td data-label="reason"><code>batch_not_supported</code></td></tr>
+                    <tr><th scope="row">Top-level value is not an object</th><td data-label="reason"><code>not_an_object</code></td></tr>
+                    <tr><th scope="row"><code>jsonrpc</code> missing or not exactly <code>"2.0"</code></th><td data-label="reason"><code>jsonrpc_version_not_2.0</code></td></tr>
+                    <tr><th scope="row"><code>method</code> missing or not a string</th><td data-label="reason"><code>method_missing_or_not_string</code></td></tr>
+                    <tr><th scope="row"><code>id</code> is not a string, number, or null</th><td data-label="reason"><code>id_not_string_number_or_null</code></td></tr>
+                    <tr><th scope="row"><code>params</code> is present but not an object or array</th><td data-label="reason"><code>params_not_object_or_array</code></td></tr>
+                    <tr><th scope="row">Any top-level member other than <code>jsonrpc</code>, <code>method</code>, <code>params</code>, <code>id</code></th><td data-label="reason"><code>unknown_member</code></td></tr>
+                    <tr><th scope="row"><code>tools/call</code> without a string <code>params.name</code></th><td data-label="reason"><code>tool_name_missing_or_not_string</code></td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 5.</strong> Rejections from <code>parse_request</code> in <code>src/jsonrpc.rs</code> and <code>src/proxy/handler.rs</code>, as documented in <code>docs/AUTHORIZATION.md</code>. All produce <code>403 jsonrpc_method_denied</code> except the content-type gate (gate 13), which produces <code>415 content_type_rejected</code>.</figcaption>
+            </figure>
+
+            <h4 id="authorization">4.3 · Authorization</h4>
+            <p>Authorization is default-deny and runs on the parsed request. The JSON-RPC <code>method</code> must appear in the global <code>allowed_methods</code> and, if the signer has an identity with its own <code>allowed_methods</code>, in that list as well. For <code>tools/call</code>, the tool is <code>params.name</code>, compared exactly with no case folding, trimming, or prefix matching. The effective list is the identity's <code>allowed_tools</code> if present, otherwise the global <code>allowed_tools</code>. In secure mode, no list at all denies every tool; an explicit empty list denies every tool even in development mode.</p>
+            <p>A valid signature therefore does not imply authorization: it establishes only which key sent the request. If a key belongs to the <code>agent-1</code> identity with <code>allowed_tools = ["ping", "search"]</code>, a correctly signed <code>tools/call</code> for <code>shell</code> is refused with <code>403 jsonrpc_tool_denied</code> and detail <code>tool=shell identity=agent-1</code>; that exact response was observed from the release binary in §8.1. The <code>q-sentinel policy explain</code> subcommand calls the same <code>authorize</code> function, so operators can inspect a decision without starting the listener. Authorization deliberately does not inspect tool arguments or resource URIs, impose rate limits, or judge responses; those belong to the upstream server or a different layer [<a href="#ref-repo">13</a>].</p>
+          </section>
+
+          <!-- ============================== 5 REPLAY ============================== -->
+          <section id="replay">
+            <h3><span class="sec-num">05</span> Replay protection</h3>
+            <p>A signature alone does not stop a captured request from being sent twice. Replay protection in q-sentinel is anchored to the signed timestamp and backed by durable state before acceptance. Let <code>W</code> be <code>replay_window_secs</code>. A timestamp is fresh only when <code>|now − timestamp| ≤ W</code> and it is not older than the guard's persisted high-water mark minus <code>W</code>. Both bounds are checked before the ML-DSA-65 signature is verified (gate 10), so a stale request never reaches the expensive operation or the upstream.</p>
+            <p>An accepted nonce is retained until <code>now + 2·W + 1</code>. The reason is asymmetric freshness: a timestamp may be up to one window ahead of the receiving clock, so it can remain fresh for up to two windows after acceptance. Sweeping a nonce at <code>now + 2·W</code> would let its last fresh second replay; F21 records that off-by-one and the test <code>nonce_outlives_its_last_fresh_second</code> that fails without the additional second. Expiry is recomputed on load from the persisted signed timestamp under the current policy window, so raising <code>replay_window_secs</code> across a restart cannot reopen a nonce whose old expiry had passed while its timestamp is fresh again under the new window (F42).</p>
+            <p>With <code>replay_state_path</code> configured (required in secure mode), the nonce is written to a JSONL write-ahead log before the request is accepted. The guard appends the record, flushes, and calls <code>sync_data</code> before inserting it in memory and before the handler forwards; if the write or sync fails, nothing is inserted and the client receives <code>503 replay_state_error</code>. The file is held under an exclusive lock for the process lifetime, so two proxies cannot share a replay state by accident. Each record carries the nonce, its signed timestamp (<code>timestamp_unix</code>), and its acceptance reading (<code>accepted_at_unix</code>); a compacted file begins with a high-water line (<code>high_water_unix</code>), and records written by 0.4.3 still load. Unknown fields in records or the high-water line are rejected (F43). On Unix the parent directory is synced after a rename or new state file (F44); on Windows that sync is a no-op (N11).</p>
+            <p>Loading fails closed on malformed or oversized state. State lines are read through a length-capped reader rather than allocating a whole line, an overlong line or overlong unterminated tail refuses startup, and only a torn final record of at most one record's length is truncated (F26, F28). The in-memory map is capped by <code>max_replay_entries</code> (default 100,000). When the cap is reached, new nonces are refused with <code>replay_state_error</code> and detail <code>cache_exhausted</code>; the guard never evicts a live nonce to make room, because evicting live evidence would convert a resource limit into a replay window. If an append fails and its rollback also fails, the guard marks itself broken and refuses further writes (F23).</p>
+            <p>Clock rollback is only partly enforceable. The guard remembers <code>high_water</code>, the largest clock reading it has used, persisted with the WAL. A forward clock jump can sweep records; when the clock returns, a timestamp older than <code>high_water − W</code> is treated as stale, so a correction cannot revive a forgotten nonce (F41). After a rollback of more than one window the proxy answers <code>403 timestamp_out_of_window</code> with <code>clock_behind_secs=N</code> until the clock catches up; deleting the replay file to "recover" would reopen the very gap the high-water mark exists to close. A clock that is wrong from the first start and never jumps is not detected: freshness is always relative to the host clock.</p>
+
+            <figure class="lab-figure" id="replay-explorer">
+              <div class="lab" id="replay-lab">
+                <div class="lab-head">
+                  <strong>Figure 3 · Replay freshness timeline</strong>
+                  <span class="pill ok" id="replay-pill">fresh</span>
+                </div>
+                <div class="lab-body">
+                  <div class="replay-layout">
+                    <div class="replay-controls">
+                      <div class="range-field">
+                        <div class="range-head"><label for="replay-window">Window W</label><output id="replay-window-label" for="replay-window">±300 s</output></div>
+                        <input type="range" id="replay-window" min="60" max="900" step="30" value="300">
+                      </div>
+                      <div class="range-field">
+                        <div class="range-head"><label for="replay-offset">Timestamp offset</label><output id="replay-offset-label" for="replay-offset">+0 s</output></div>
+                        <input type="range" id="replay-offset" min="-900" max="900" step="60" value="0">
+                      </div>
+                      <div class="jump-row" role="group" aria-label="Clock scenario">
+                        <button type="button" data-jump="normal" aria-pressed="true">Clock normal</button>
+                        <button type="button" data-jump="jump" aria-pressed="false">Jump +3,600 s, then correct</button>
+                      </div>
+                      <div class="replay-readout">
+                        <div class="replay-kv"><span>now (synthetic)</span><strong id="replay-now">1,700,000,000</strong></div>
+                        <div class="replay-kv"><span>signed timestamp</span><strong id="replay-ts">1,700,000,000 (+0 s)</strong></div>
+                        <div class="replay-kv"><span>replay high-water</span><strong id="replay-hwm">1,700,000,000 (current clock)</strong></div>
+                        <div class="replay-kv"><span>nonce retained until</span><strong id="replay-expiry">1,700,000,601 = now + 2·300 + 1</strong></div>
+                      </div>
+                    </div>
+                    <div class="replay-side">
+                      <div class="timeline" aria-hidden="true">
+                        <div class="timeline-track">
+                          <div class="timeline-fresh" id="replay-bar-fresh"></div>
+                          <div class="timeline-retain" id="replay-bar-retain"></div>
+                          <div class="timeline-mark now" id="replay-mark-now"></div>
+                          <div class="timeline-mark ts" id="replay-mark-ts"></div>
+                          <div class="timeline-mark hw" id="replay-mark-hw" hidden></div>
+                        </div>
+                        <div class="timeline-labels"><span>now − 2W</span><span>now</span><span>now + 2W + 1</span></div>
+                        <div class="legend">
+                          <span><i class="sw-fresh"></i>fresh band now ± W</span>
+                          <span><i class="sw-retain"></i>retention to now + 2W + 1</span>
+                          <span><i class="sw-now"></i>now</span>
+                          <span><i class="sw-ts"></i>signed timestamp</span>
+                          <span><i class="sw-hw"></i>high-water</span>
+                        </div>
+                      </div>
+                      <div class="replay-formula" id="replay-formula"></div>
+                      <p class="replay-detail" id="replay-detail"></p>
+                      <div class="replay-verdict" id="replay-verdict"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <figcaption><strong>Figure 3.</strong> Freshness arithmetic from <code>ReplayGuard::timestamp_is_fresh</code>, modelled in the browser with a fixed synthetic clock (<code>now = 1,700,000,000</code> s) and no state file. Drag the offset to move the signed timestamp; toggle the clock scenario to model a +3,600 s forward jump followed by correction, which raises the high-water mark and causes timestamps more than one window behind it to be rejected. The lab reproduces the freshness decision and the <code>clock_behind_secs</code> report, not the WAL's fsync path.</figcaption>
+            </figure>
+          </section>
+
+          <!-- ============================== 6 TRANSPORT & AUDIT ============================== -->
+          <section id="transport">
+            <h3><span class="sec-num">06</span> Transport, streaming, and audit</h3>
+            <p>q-sentinel enforces policy on the HTTP hop it owns and on the upstream leg it opens. The client-facing listener is deliberately plain HTTP; the upstream leg is deliberately post-quantum. Both ends have explicit bounds so a slow or hostile peer cannot hold the proxy's memory or file descriptors.</p>
+
+            <h4>Upstream transport and connection reuse</h4>
+            <p>The listener binds loopback by default; binding any non-loopback address requires <code>--allow-remote-listen</code> (F11). It does not terminate TLS and does not authenticate clients, so a remote deployment is expected to sit behind an authenticating TLS terminator; treating the listener itself as an internet-facing gateway is outside the threat model (N5). <code>/healthz</code> and <code>/metrics</code> answer loopback peers only unless <code>allow_remote_health_metrics = true</code>.</p>
+            <p>New upstream connections use <code>rustls</code> 0.23 with the <code>aws-lc-rs</code> provider, TLS 1.3 only, Mozilla roots through <code>webpki-roots</code>, and an optional extra CA bundle. Unless <code>allow_classical_fallback = true</code>, the negotiated key-exchange group must be <code>X25519MLKEM768</code>, the hybrid of ML-KEM-768 and X25519 specified in RFC 10024 [<a href="#ref-rfc10024">6</a>]. The group is checked after the handshake and before any HTTP request byte is written; pooled connections are re-checked against the current policy before reuse, and an idle connection pool is bounded per authority and policy digest. A handshake that negotiates a classical group is refused with <code>502 tls_downgrade_blocked</code> and detail <code>negotiated=&lt;group&gt;</code>. The check covers only the proxy's own handshake; it is not remote attestation of the upstream (P6).</p>
+            <p>Once a request has been sent, a failure to obtain a response is never retried. If the connection breaks after the send began, the upstream may already have executed the call, so the proxy answers <code>502 upstream_error</code> with detail <code>send_ambiguous</code> and records the event; retrying could duplicate a side effect (F2). The harness test <code>transport::test_ambiguous_send_is_not_retried</code> asserts the upstream sees exactly one request. Non-streaming requests share a total wall-clock budget (<code>request_timeout_secs</code>, 30 s default) and a connect timeout that may not exceed it (10 s default).</p>
+
+            <h4>Bounded response streaming</h4>
+            <p>Responses are relayed chunk by chunk. Before relaying, hop-by-hop headers and headers nominated by <code>Connection</code> are stripped, <code>Content-Length</code> is re-framed, and duplicate <code>Set-Cookie</code> headers are preserved rather than collapsed (F14, F20). Once a streaming response has started it cannot be turned into an error status; instead the relay enforces a byte cap (<code>max_stream_bytes</code>, 8 MiB default), an idle gap (<code>stream_chunk_timeout_secs</code>, 15 s), a hard lifetime (<code>max_stream_duration_secs</code>, 300 s), a slow-client send timeout, and a global stream permit count (<code>max_concurrent_streams</code>, 32 default). Exceeding the global permit before a stream starts answers <code>503 stream_capacity_exceeded</code>; exceeding any budget once started cuts the stream and appends a <code>stream_aborted</code> entry with one of <code>byte_cap</code>, <code>chunk_timeout</code>, <code>duration_cap</code>, <code>client_send_timeout</code>, <code>client_cancelled</code>, or <code>read_error</code> (F6, F18). A partially consumed streamed connection is never returned to the pool.</p>
+
+            <h4 id="audit">Audit hash chain</h4>
+            <p>Every rejection at gates 1–16, and every stream abort, is appended to a SHA3-256 hash-chained JSONL audit log before the response is sent. Successfully forwarded requests are not audited; this is a deliberate scope choice, so the audit log records refusals and failures rather than a full access log. Each line is a JSON object <code>{seq, ts_unix, event, detail, prev_hash, hash}</code>. The hash links each entry to its predecessor:</p>
+            <div class="equation">
+              <span><code>hash<sub>i</sub> = SHA3-256(prev_hash<sub>i</sub> ‖ seq_le64 ‖ ts_le64 ‖ event ‖ 0x1f ‖ detail)</code></span>
+              <small>(2)</small>
+            </div>
+            <p>Here <code>prev_hash</code> is the raw 32-byte digest of the previous entry (32 zero bytes for entry 1), <code>seq</code> and <code>ts_unix</code> are little-endian 64-bit integers, <code>event</code> is the UTF-8 event name, <code>0x1f</code> is a single unit separator byte, and <code>detail</code> is the UTF-8 detail string. Client-controlled text in <code>detail</code> (paths, methods, header names, JSON-RPC methods, tools) is capped at <code>MAX_DETAIL_BYTES</code> = 1 KiB at the single write choke point, with longer values keeping a prefix and a byte count (F25). A line longer than 64 KiB, a blank line, an oversized field, or a broken chain causes startup to fail closed (F5, F26). The file is held under an exclusive lock; a second proxy cannot append to it. With <code>audit_fail_closed = true</code> (mandatory in secure mode) a failed audit write turns the response into <code>503 q_sentinel_audit_failure</code>; the request is never forwarded because of an audit failure. The Linux-only test with <code>/dev/full</code> exercises that path (P2); see §9 for the Windows gap.</p>
+            <p>The chain is tamper-evident, not tamper-proof. Editing, deleting, reordering, or inserting an interior entry breaks verification at that point, because the next line's <code>prev_hash</code> and the recomputed hash no longer agree. An attacker who rewrites the entire file and recomputes every hash produces a chain that is internally consistent; detecting that requires recording the terminal hash outside the log and passing it to <code>q-sentinel audit-check --expect-hash</code> (P3). The lab below uses the seven entries written by the real release binary during the end-to-end smoke run in §8.1; the page recomputes the same hash function in JavaScript and checks the chain against the external anchor printed by <code>audit-check</code>.</p>
+
+            <figure class="lab-figure" id="audit-explorer">
+              <div class="lab" id="audit-lab">
+                <div class="lab-head">
+                  <strong>Figure 4 · Audit-chain lab</strong>
+                  <span class="pill soft">7 real entries · from the smoke run</span>
+                </div>
+                <div class="lab-body">
+                  <div class="control-row no-print" role="group" aria-label="Tamper with the audit chain">
+                    <button type="button" id="audit-edit">Edit line 2 detail</button>
+                    <button type="button" id="audit-delete">Delete line 2</button>
+                    <button type="button" id="audit-rewrite">Recompute every hash</button>
+                    <button type="button" id="audit-restore">Restore original</button>
+                  </div>
+                  <div class="audit-lines" id="audit-lines" aria-live="polite"></div>
+                  <div class="audit-status ok" id="audit-status" aria-live="polite"></div>
+                  <div class="anchor-box">
+                    <strong>External anchor</strong> · terminal hash recorded outside the log:
+                    <code id="audit-anchor-value">fa004b596f47451828d6997a83171d7ed80b96f5ed89f29dfa3fb806d5207ce8</code><br>
+                    <span id="audit-anchor-note">checking…</span>
+                  </div>
+                  <script type="application/json" id="audit-sample">[{"seq":1,"ts_unix":1798262886,"event":"method_not_allowed","detail":"method=GET","prev_hash":"0000000000000000000000000000000000000000000000000000000000000000","hash":"45f1e2a45edd5a1296f5b623823adc1b45c5112571ee08a0af820eed487b2e7a"},{"seq":2,"ts_unix":1798262886,"event":"policy_override_attempt","detail":"header=x-skip-verify","prev_hash":"45f1e2a45edd5a1296f5b623823adc1b45c5112571ee08a0af820eed487b2e7a","hash":"a5e4aafe09d9f7605496c920b0350b205953ea919297cf0bc06034741cd5646c"},{"seq":3,"ts_unix":1798262886,"event":"path_not_allowed","detail":"path=/admin","prev_hash":"a5e4aafe09d9f7605496c920b0350b205953ea919297cf0bc06034741cd5646c","hash":"0467efda0816d286689b3e74f2a6b3f37511eea6007b4e8b6070f0c6229b22f2"},{"seq":4,"ts_unix":1798262886,"event":"envelope_headers_missing","detail":"header=x-qsentinel-version","prev_hash":"0467efda0816d286689b3e74f2a6b3f37511eea6007b4e8b6070f0c6229b22f2","hash":"c55024dbee9128cd4cfe6fd85108b1bc7ed27279921c0080053d874ff0358565"},{"seq":5,"ts_unix":1798262888,"event":"upstream_error","detail":"connect_failed","prev_hash":"c55024dbee9128cd4cfe6fd85108b1bc7ed27279921c0080053d874ff0358565","hash":"efa7b81ddba66d76bd6340f0e8799fde85b978482f8e4738d9eefaf4886cff56"},{"seq":6,"ts_unix":1798262888,"event":"nonce_replay","detail":"duplicate_nonce","prev_hash":"efa7b81ddba66d76bd6340f0e8799fde85b978482f8e4738d9eefaf4886cff56","hash":"5c7f643cc9d006a0b363076aafb760f4a1fab1d5a1f9ab6d787dedc661f5639f"},{"seq":7,"ts_unix":1798262888,"event":"jsonrpc_tool_denied","detail":"tool=shell identity=agent-1","prev_hash":"5c7f643cc9d006a0b363076aafb760f4a1fab1d5a1f9ab6d787dedc661f5639f","hash":"fa004b596f47451828d6997a83171d7ed80b96f5ed89f29dfa3fb806d5207ce8"}]</script>
+                </div>
+              </div>
+              <figcaption><strong>Figure 4.</strong> Audit-chain lab. The seven entries were written by <code>q-sentinel.exe</code> v0.5.0 during the smoke run documented in Table 11; their terminal hash <code>fa004b59…d5207ce8</code> is the anchor printed by <code>audit-check</code> and matches <code>--expect-hash</code>. Edit or delete line 2 to break the chain at the first affected entry; recomputing every hash makes the file internally consistent again, but the status then reports that the terminal hash no longer matches the external anchor. The implementation mirrors <code>src/audit.rs</code> (SHA3-256 over little-endian sequence and timestamp, event, <code>0x1f</code>, detail).</figcaption>
+            </figure>
+          </section>
+
+          <!-- ============================== 7 IMPLEMENTATION ============================== -->
+          <section id="implementation">
+            <h3><span class="sec-num">07</span> Implementation</h3>
+            <p>q-sentinel is written in Rust 2021 with a minimum supported Rust version of 1.85, built and measured with rustc 1.100.1. Both crate roots (<code>src/lib.rs</code> and <code>src/main.rs</code>) begin with <code>#![forbid(unsafe_code)]</code>, so the compiler rejects any <code>unsafe</code> block or function in the crate; none appears in the measured tree (F34). The release profile enables fat LTO and a single codegen unit, which made the release test build take 2 min 27 s on this host. One binary provides six subcommands: <code>keygen</code>, <code>sign</code>, <code>proxy</code>, <code>audit-check</code>, and <code>policy validate</code> / <code>policy explain</code>.</p>
+            <p>The crate declares 24 normal direct dependencies and 4 development dependencies; <code>Cargo.lock</code> resolves 195 packages. Table 6 groups the security-relevant ones. Adding no dependency without a reason is a project rule; the list below is the whole normal dependency set, compressed by role. None of <code>ml-dsa</code>, <code>aws-lc-rs</code>, <code>rustls</code>, <code>hyper</code>, or <code>axum</code> was independently reviewed for this project (N1, N7); <code>cargo audit</code> checks published advisories only.</p>
+
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="Principal dependencies">
+                  <thead><tr><th scope="col">Role</th><th scope="col">Crates (Cargo.toml)</th><th scope="col">Use in q-sentinel</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">Signatures</th><td data-label="Crates"><code>ml-dsa</code> 0.1.3</td><td data-label="Use">ML-DSA-65 key generation, signing, verifying; fixed 1,952-byte key and 3,309-byte signature lengths. RustCrypto implementation, not independently audited (N1).</td></tr>
+                    <tr><th scope="row">Hashing</th><td data-label="Crates"><code>sha3</code> 0.10</td><td data-label="Use">SHA3-256 for the body digest, key fingerprint, and audit chain.</td></tr>
+                    <tr><th scope="row">TLS</th><td data-label="Crates"><code>rustls</code> 0.23, <code>tokio-rustls</code> 0.26, <code>rustls-pemfile</code> 2, <code>webpki-roots</code> 1 (provider: <code>aws-lc-rs</code>)</td><td data-label="Use">Upstream TLS 1.3, certificate and CA bundle loading, <code>X25519MLKEM768</code> negotiation. <code>rustls-pemfile</code> carries the unmaintained warning in §8.1 (N7).</td></tr>
+                    <tr><th scope="row">HTTP</th><td data-label="Crates"><code>hyper</code> 1, <code>hyper-util</code> 0.1, <code>axum</code> 0.8, <code>http</code> 1, <code>http-body</code> 1, <code>http-body-util</code> 0.1</td><td data-label="Use">Loopback server, upstream client, request and response body handling, header maps.</td></tr>
+                    <tr><th scope="row">Encoding</th><td data-label="Crates"><code>serde</code> 1, <code>serde_json</code> 1, <code>toml</code> 0.8, <code>hex</code> 0.4</td><td data-label="Use">Policy TOML, audit and replay JSONL, strict JSON-RPC parsing base, hex headers and digests.</td></tr>
+                    <tr><th scope="row">Runtime</th><td data-label="Crates"><code>tokio</code> 1, <code>tokio-stream</code> 0.1</td><td data-label="Use">Async runtime, timers, synchronisation, file I/O, blocking pool for fsyncs.</td></tr>
+                    <tr><th scope="row">Support</th><td data-label="Crates"><code>clap</code> 4.5, <code>rand</code> 0.8, <code>subtle</code> 2, <code>zeroize</code> 1, <code>thiserror</code> 2, <code>fs2</code> 0.4</td><td data-label="Use">CLI, key and nonce randomness, constant-time fingerprint equality, seed wiping, error types, exclusive file locks.</td></tr>
+                    <tr><th scope="row">Dev only</th><td data-label="Crates"><code>bytes</code> 1, <code>proptest</code> 1, <code>rcgen</code> 0.13, <code>tempfile</code> 3</td><td data-label="Use">Harness mock certificates, property tests, temporary state directories.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 6.</strong> Direct dependencies declared in <code>Cargo.toml</code>. Version requirements are shown as written there; <code>Cargo.lock</code> pins 195 packages in total and its SHA-256 is recorded in §8.1. The <code>aws-lc-rs</code> provider is enabled through <code>rustls</code>'s default crypto provider.</figcaption>
+            </figure>
+
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="Rust code size">
+                  <thead><tr><th scope="col">Component</th><th scope="col">Files</th><th scope="col">Physical lines</th><th scope="col">Nonblank lines</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row"><code>src/</code> (library and binary)</th><td data-label="Files">30</td><td data-label="Physical lines">7,235</td><td data-label="Nonblank lines">6,633</td></tr>
+                    <tr><th scope="row"><code>tests/adversarial_harness/</code></th><td data-label="Files">11</td><td data-label="Physical lines">3,441</td><td data-label="Nonblank lines">3,138</td></tr>
+                    <tr><th scope="row"><code>fuzz/fuzz_targets/</code></th><td data-label="Files">4</td><td data-label="Physical lines">307</td><td data-label="Nonblank lines">283</td></tr>
+                    <tr><th scope="row"><strong>Total</strong></th><td data-label="Files"><strong>45</strong></td><td data-label="Physical lines"><strong>10,983</strong></td><td data-label="Nonblank lines"><strong>10,054</strong></td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 7.</strong> Rust source size at commit <code>a141dd1</code>, counted over the 45 <code>.rs</code> files in <code>src/</code>, <code>tests/</code>, and <code>fuzz/fuzz_targets/</code>; build output under <code>fuzz/target/</code> is excluded. The 45 files include inline unit-test modules and the live adversarial harness.</figcaption>
+            </figure>
+
+            <p>Three implementation habits show up across modules. First, untrusted input is bounded before allocation: headers at 64 KiB, bodies at <code>max_body_bytes</code> (2 MiB default, 64 MiB hard ceiling), envelope fields as in Table 3, audit detail at 1 KiB, audit lines at 64 KiB, and replay/audit state lines read through <code>bounded_io</code>. Second, persistence is explicit: the WAL and audit log append, flush, and <code>sync_data</code> on a blocking thread (<code>spawn_blocking</code>) rather than the async reactor, and a new or renamed file syncs its parent directory on Unix through <code>durable::sync_parent_dir</code>. Third, failures are not papered over: clock reads before the Unix epoch return an error (<code>503 clock_unavailable</code>) rather than timestamp zero (F22); a broken audit or replay writer refuses further writes (F23); metrics label sets are fixed and checked at compile time (F29), with every series present at zero. The implementation also keeps a deterministic metrics rendering for tests and never uses a request header or JSON-RPC value to alter policy.</p>
+          </section>
+
+          <!-- ============================== 8 EVALUATION ============================== -->
+          <section id="evaluation">
+            <h3><span class="sec-num">08</span> Evaluation</h3>
+            <p>This section reports what was run on 26 December 2026 (verification log stamped <code>2026-12-26T05:15:21Z</code>) and what those runs measured. All numbers come from one host: Windows 11 x86_64 (<code>MINGW64_NT-10.0-26300 3.6.10-5a1665c8.x86_64</code>), Intel Core i7-13650HX (14 cores / 20 threads), 16 GiB RAM, NVMe SSD, rustc 1.100.1 (<code>20ddd0171 2026-11-25</code>), cargo 1.100.1 (<code>3acc79c0e 2026-11-05</code>). Source was commit <code>a141dd151c9c8669b8e7a276bd3f9df06701269</code>, tree <code>bb1a43a9abc2e2244f09fda8a9b18e298f22c431</code>, with <code>git_dirty: no</code>; <code>Cargo.lock</code> SHA-256 was <code>b359fa92ef4479b0149e2c3d15be213a6cb97a2c5c4b5676f85d35eeb8a043ea</code>. The raw <code>verify.sh</code> log is <code>.verification/last-run.log</code>, which is gitignored by design; numbers are restated here with the commands that produced them.</p>
+
+            <h4 id="verification">8.1 · Verification results</h4>
+
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="Verification steps and results">
+                  <thead><tr><th scope="col">Check</th><th scope="col">Command</th><th scope="col">Result on this host</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">Formatting</th><td data-label="Command"><code>cargo fmt --check</code></td><td data-label="Result">exit 0 (step inside <code>verify.sh</code>)</td></tr>
+                    <tr><th scope="row">Lints</th><td data-label="Command"><code>cargo clippy --all-targets -- -D warnings</code></td><td data-label="Result">exit 0</td></tr>
+                    <tr><th scope="row">Debug tests</th><td data-label="Command"><code>cargo test --all-targets</code></td><td data-label="Result">exit 0 · 104 library + 60 live-socket passed · 1 timing test ignored · 0 failed</td></tr>
+                    <tr><th scope="row">Aggregate gate</th><td data-label="Command"><code>bash scripts/verify.sh</code></td><td data-label="Result"><code>RESULT: PASS (all steps ran and exited 0; non-linux scope, Linux-only audit-sink test not covered)</code></td></tr>
+                    <tr><th scope="row">Release tests</th><td data-label="Command"><code>cargo test --release</code></td><td data-label="Result">exit 0 · 104 library + 60 live-socket passed · 1 ignored · build 2m 27s (lib 0.40 s, harness 4.59 s at run time)</td></tr>
+                    <tr><th scope="row">Advisories</th><td data-label="Command"><code>cargo audit</code></td><td data-label="Result">exit 0 · 195 crates scanned · 0 vulnerabilities · 1 allowed warning (unmaintained <code>rustls-pemfile</code> 2.2.0, RUSTSEC-2025-0134, 2025-11-28, no fixed upgrade)</td></tr>
+                    <tr><th scope="row">Fuzzing</th><td data-label="Command">4 targets × 60 s budget</td><td data-label="Result">1,301,083 inputs executed · 0 crashes (Table 9)</td></tr>
+                    <tr><th scope="row">Smoke run</th><td data-label="Command">release binary + <code>audit-check</code></td><td data-label="Result">7 requests · 7-entry audit chain verified and anchored (Table 11)</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 8.</strong> Verification steps executed on 26 December 2026 at <code>a141dd1</code>. The aggregate gate ran every step even after a failure, all exited 0, and it reported non-Linux test scope. Three tests that only compile on Unix or Linux were absent from this Windows run and are not claimed: <code>policy::tests::secure_policy_writable_by_others_is_refused</code>, <code>forged_identity::test_keygen_file_modes_and_no_overwrite</code>, and <code>audit_fail_closed::test_unwritable_audit_sink_fails_closed</code>.</figcaption>
+            </figure>
+
+            <p>The 61 listed harness tests comprise 60 passes plus the one ignored timing test, <code>latency::measure_request_latency</code>; the 104 library tests include inline unit tests for policy, envelope framing, replay, audit hashing, and CLI helpers. Table 10 breaks the harness down by threat module. The CI workflow runs the same formatting, lint, test, release-test, and <code>cargo audit</code> steps on Linux, where the three Unix/Linux-only tests are compiled; the timing step uses an <code>--exact</code> filter and asserts that exactly one test ran, a correction for an earlier CI step that matched nothing and passed silently (F17).</p>
+
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="Coverage-guided fuzzing results">
+                  <thead><tr><th scope="col">Target</th><th scope="col">Input</th><th scope="col">Property checked beyond "no panic"</th><th scope="col">Inputs in 60 s</th><th scope="col">Crashes</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row"><code>envelope</code></th><td data-label="Input">timestamp, NUL-separated header fields, body</td><td data-label="Property">An accepted context yields the domain tag plus exactly seven length-prefixed fields; timestamp and body-digest fields match the input encodings; canonicalization is idempotent.</td><td data-label="Inputs">943,186</td><td data-label="Crashes">0</td></tr>
+                    <tr><th scope="row"><code>jsonrpc_authorize</code></th><td data-label="Input">request body</td><td data-label="Property">A body accepted by the strict parser reads the same <code>method</code> and <code>params.name</code> under plain last-wins <code>serde_json</code>; a permitted request uses a method in the identity's list, and a permitted <code>tools/call</code> names a listed tool.</td><td data-label="Inputs">349,216</td><td data-label="Crashes">0</td></tr>
+                    <tr><th scope="row"><code>audit_verify</code></th><td data-label="Input">audit log file</td><td data-label="Property">A log <code>verify_chain</code> accepts can be opened, appended to, and verifies with exactly one more entry; a rejected non-empty log is refused at open.</td><td data-label="Inputs">4,407</td><td data-label="Crashes">0</td></tr>
+                    <tr><th scope="row"><code>replay_wal</code></th><td data-label="Input">replay state file</td><td data-label="Property">An accepted file loads at most <code>max_entries</code> nonces; the rewritten file loads again with the same nonces (fewer only if one expired as the clock moved); the high-water mark does not decrease and covers the clock reading taken before each open.</td><td data-label="Inputs">4,274</td><td data-label="Crashes">0</td></tr>
+                    <tr><th scope="row"><strong>Total</strong></th><td data-label="Input">4 targets</td><td data-label="Property">60 s budget per target (cargo-fuzz reported 61 s elapsed each)</td><td data-label="Inputs"><strong>1,301,083</strong></td><td data-label="Crashes"><strong>0</strong></td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 9.</strong> Fuzz targets run with <code>cargo +nightly-2026-12-01 fuzz run &lt;target&gt; corpus/&lt;target&gt; seeds/&lt;target&gt; -- -max_total_time=60</code> on the Windows host, with the MSVC ASan runtime directory on <code>PATH</code>. The two file-format targets are I/O-bound and executed far fewer inputs than the in-memory parsers. This is a 60-second smoke run per target, not a fuzzing campaign; header canonicalization in <code>proxy/enforce.rs</code> is not directly fuzzed (N12).</figcaption>
+            </figure>
+
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="Live-socket adversarial harness modules">
+                  <thead><tr><th scope="col">Module</th><th scope="col">Listed</th><th scope="col">Passed</th><th scope="col">What it drives</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row"><code>audit_fail_closed</code></th><td data-label="Listed">3</td><td data-label="Passed">3</td><td data-label="Focus">Tampered, blank, or corrupt audit logs refuse startup; <code>audit-check</code> requires a matching anchor.</td></tr>
+                    <tr><th scope="row"><code>downgrade</code></th><td data-label="Listed">3</td><td data-label="Passed">3</td><td data-label="Focus">Classical TLS blocked on new upstream connections; explicit opt-in positive control; mismatched upstream CA fails handshake.</td></tr>
+                    <tr><th scope="row"><code>forged_identity</code></th><td data-label="Listed">12</td><td data-label="Passed">12</td><td data-label="Focus">Method/path/query/content-type substitution, nonce and payload tampering, duplicate/truncated/wrong-version headers, non-canonical timestamp, other ML-DSA parameter-set sizes, prompt-injected override header.</td></tr>
+                    <tr><th scope="row"><code>framing_bounds</code></th><td data-label="Listed">7</td><td data-label="Passed">7</td><td data-label="Focus">Oversized headers and bodies, truncated and zero-byte bodies, ambiguous framing, unreadable <code>Connection</code>, remote-listen flag.</td></tr>
+                    <tr><th scope="row"><code>latency</code></th><td data-label="Listed">1</td><td data-label="Passed">0 (ignored)</td><td data-label="Focus"><code>measure_request_latency</code>; timing measurement, ignored by default and run explicitly in §8.2.</td></tr>
+                    <tr><th scope="row"><code>policy_bypass</code></th><td data-label="Listed">7</td><td data-label="Passed">7</td><td data-label="Focus">Unapproved path before verification, revoked-key precedence, method denial, oversized audit detail cap, empty allowlist startup refusal, explicit path allowlist.</td></tr>
+                    <tr><th scope="row"><code>replay</code></th><td data-label="Listed">7</td><td data-label="Passed">7</td><td data-label="Focus">Replay across restart, concurrent duplicates accept exactly one, torn WAL across restart, nonce present in WAL before response, retention rollover, case handling and cache exhaustion.</td></tr>
+                    <tr><th scope="row"><code>secure_mode</code></th><td data-label="Listed">4</td><td data-label="Passed">4</td><td data-label="Focus">Omitted mode defaults to secure and refuses weak startup; duplicate-key smuggling blocked; one JSON content type forwarded; per-identity and per-tool authorization.</td></tr>
+                    <tr><th scope="row"><code>transport</code></th><td data-label="Listed">17</td><td data-label="Passed">17</td><td data-label="Focus">Stream byte/idle/lifetime/slow-client caps and global stream limit, duplicate <code>Set-Cookie</code>, concurrency 429, pool reuse and idle eviction, metrics, ambiguous send never retried, health/metrics peer gating, SSE relay.</td></tr>
+                    <tr><th scope="row"><strong>Total</strong></th><td data-label="Listed"><strong>61</strong></td><td data-label="Passed"><strong>60 + 1 ignored</strong></td><td data-label="Focus">104 library tests add the remaining passes (164 total).</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 10.</strong> Live-socket harness modules on Windows (61 tests listed: 60 passed, 1 ignored, 0 failed). The harness generates a private CA, starts a rustls mock upstream supporting PQ and classical TLS plus JSON, SSE, stall, flood, and abort modes, and drives the real <code>q-sentinel</code> binary over TCP.</figcaption>
+            </figure>
+
+            <p>The final check was an end-to-end smoke run of the release binary (<code>target/release/q-sentinel.exe</code>). <code>keygen</code> produced the fingerprint <code>fada566b4b7150f2c7e4cd7b34d181cf61bed0514873256385ad97ff77ac26bf</code>. The policy ran in explicit secure mode with <code>require_ml_dsa = true</code>, <code>allow_classical_fallback = false</code>, <code>audit_fail_closed = true</code>, a replay WAL path, <code>replay_window_secs = 300</code>, and one identity <code>agent-1</code> with <code>allowed_tools = ["ping", "search"]</code>. The proxy listened on <code>127.0.0.1:18443</code> and targeted <code>https://127.0.0.1:9</code>, a deliberately closed port, so that a valid signed request would pass every gate and fail only at the upstream connect. Requests were sent with <code>HttpClient</code> over the loopback listener; Table 11 lists the seven responses and the audit entry each produced.</p>
+
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="End-to-end smoke run requests and audit chain">
+                  <thead><tr><th scope="col">#</th><th scope="col">Request</th><th scope="col">Status</th><th scope="col">Response event · detail</th><th scope="col">Audit line</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">01</th><td data-label="Request"><code>GET /mcp</code></td><td data-label="Status">405</td><td data-label="Event"><code>method_not_allowed</code> · <code>method=GET</code></td><td data-label="Audit">seq 1</td></tr>
+                    <tr><th scope="row">02</th><td data-label="Request"><code>POST /mcp</code> + <code>X-Skip-Verify: 1</code></td><td data-label="Status">403</td><td data-label="Event"><code>policy_override_attempt</code> · <code>header=x-skip-verify</code></td><td data-label="Audit">seq 2</td></tr>
+                    <tr><th scope="row">03</th><td data-label="Request"><code>POST /admin</code></td><td data-label="Status">403</td><td data-label="Event"><code>path_not_allowed</code> · <code>path=/admin</code></td><td data-label="Audit">seq 3</td></tr>
+                    <tr><th scope="row">04</th><td data-label="Request"><code>POST /mcp</code>, body <code>{}</code>, no envelope</td><td data-label="Status">403</td><td data-label="Event"><code>envelope_headers_missing</code> · <code>header=x-qsentinel-version</code></td><td data-label="Audit">seq 4</td></tr>
+                    <tr><th scope="row">05</th><td data-label="Request">Signed <code>tools/call</code> ping</td><td data-label="Status">502</td><td data-label="Event"><code>upstream_error</code> · <code>connect_failed</code></td><td data-label="Audit">seq 5</td></tr>
+                    <tr><th scope="row">06</th><td data-label="Request">Same signed ping sent again</td><td data-label="Status">403</td><td data-label="Event"><code>nonce_replay</code> · <code>duplicate_nonce</code></td><td data-label="Audit">seq 6</td></tr>
+                    <tr><th scope="row">07</th><td data-label="Request">Signed <code>tools/call</code> shell</td><td data-label="Status">403</td><td data-label="Event"><code>jsonrpc_tool_denied</code> · <code>tool=shell identity=agent-1</code></td><td data-label="Audit">seq 7</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 11.</strong> End-to-end smoke run of <code>q-sentinel.exe</code> v0.5.0 with a real generated key and secure-mode policy. The first row's sequence cell is <code>01</code>. Request 5 passed framing, envelope, key, freshness, signature, durable nonce, media type, strict JSON-RPC parse, and authorization before failing to connect to the closed upstream port; request 6 proves the nonce was recorded; request 7 proves per-tool default deny. <code>audit-check --log audit.jsonl</code> printed <code>audit chain OK: 7 entries</code> and <code>last hash: fa004b596f47451828d6997a83171d7ed80b96f5ed89f29dfa3fb806d5207ce8</code>, and the same result with <code>--expect-hash</code> set to that value. The seven entries are reproduced verbatim in Figure 4.</figcaption>
+            </figure>
+
+            <p>The smoke run exercises the real binary through every rejection gate up to nonce persistence and an upstream connect attempt, but its upstream was closed by design; it does not demonstrate a successful forwarded MCP call. Successful forwarding, response header hygiene, streaming, and pool behavior are covered by the mock-upstream harness tests instead. The mock upstream is a purpose-built rustls server, not a full MCP implementation.</p>
+
+            <h4 id="performance">8.2 · Performance</h4>
+            <p>Two measurements were taken in release mode. The first isolates signature verification: <code>crypto::sig::tests::verify_cost_is_measured_not_guessed</code> times 200 warm ML-DSA-65 verifications per run. Five runs on this host took 61.5, 66.5, 62.5, 61.0, and 74.4 µs/op, a median of 62.5 µs/op (sorted: 61.0, 61.5, 62.5, 66.5, 74.4). That is the cost of the primitive alone on one core-class of this machine, not of a request.</p>
+            <p>The second measures request latency through the real proxy: <code>latency::measure_request_latency</code>, run with <code>--ignored --exact</code>. For each of five paths, one keep-alive loopback connection sends 1,050 pre-signed requests (50 warm-up, 1,000 sampled) and records elapsed time per request. Every request is signed before timing begins, so client signing is excluded. The upstream is a local rustls server configured for TLS 1.3 with <code>X25519MLKEM768</code>. Five complete runs were collected on the same host; Table 12 gives p50 / p95 / p99 in microseconds for each run, and the last row gives the median of the five p50 values. Figure 5 plots the same data.</p>
+
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="Loopback latency runs">
+                  <thead><tr><th scope="col">Run</th><th scope="col">Direct to upstream TLS</th><th scope="col">Proxy · in-memory replay</th><th scope="col">Proxy · fsynced WAL</th><th scope="col">Bad signature · audited</th><th scope="col">Missing headers · audited</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">1</th><td data-label="Direct">107 / 197 / 288</td><td data-label="In-memory">426 / 662 / 838</td><td data-label="WAL">891 / 1,164 / 1,362</td><td data-label="Bad signature">757 / 1,046 / 1,291</td><td data-label="Missing headers">526 / 742 / 902</td></tr>
+                    <tr><th scope="row">2</th><td data-label="Direct">120 / 231 / 318</td><td data-label="In-memory">540 / 684 / 862</td><td data-label="WAL">946 / 1,284 / 1,585</td><td data-label="Bad signature">798 / 1,058 / 1,292</td><td data-label="Missing headers">528 / 716 / 864</td></tr>
+                    <tr><th scope="row">3</th><td data-label="Direct">107 / 192 / 242</td><td data-label="In-memory">524 / 656 / 805</td><td data-label="WAL">879 / 1,198 / 1,449</td><td data-label="Bad signature">795 / 1,056 / 1,252</td><td data-label="Missing headers">585 / 836 / 1,139</td></tr>
+                    <tr><th scope="row">4</th><td data-label="Direct">104 / 172 / 231</td><td data-label="In-memory">440 / 616 / 728</td><td data-label="WAL">958 / 1,209 / 1,381</td><td data-label="Bad signature">768 / 1,023 / 1,168</td><td data-label="Missing headers">544 / 822 / 1,124</td></tr>
+                    <tr><th scope="row">5</th><td data-label="Direct">84 / 174 / 274</td><td data-label="In-memory">498 / 673 / 863</td><td data-label="WAL">1,022 / 1,437 / 1,874</td><td data-label="Bad signature">834 / 1,133 / 1,382</td><td data-label="Missing headers">569 / 774 / 951</td></tr>
+                    <tr><th scope="row"><strong>Median of p50</strong></th><td data-label="Direct"><strong>107</strong></td><td data-label="In-memory"><strong>498</strong></td><td data-label="WAL"><strong>946</strong></td><td data-label="Bad signature"><strong>795</strong></td><td data-label="Missing headers"><strong>544</strong></td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 12.</strong> Loopback latency in microseconds, p50 / p95 / p99, for five runs of 1,000 sampled pre-signed requests per path after 50 warm-up requests. Direct traffic goes from the client to the mock upstream over TLS 1.3 with <code>X25519MLKEM768</code>, bypassing the proxy. In-memory replay accepts through the proxy without a replay state file; the fsynced WAL path adds the write-ahead log append and sync. Bad signature flips one bit in the signature and receives an audited 403; missing headers sends no envelope and receives an audited 403. A first harness invocation panicked at <code>latency.rs:99:59</code> and was excluded; the five successful runs above were collected in reruns.</figcaption>
+            </figure>
+
+            <figure>
+              <div class="perf-grid">
+                <div class="perf-card">
+                  <h5>ML-DSA-65 verification, 5 release runs</h5>
+                  <p>microseconds per operation · 200 ops per run · median 62.5 µs</p>
+                  <div class="bar-row"><span class="bar-label">run 1</span><span class="bar-track"><span class="bar-fill" style="width:82.7%"></span></span><span class="bar-value">61.5 µs</span></div>
+                  <div class="bar-row"><span class="bar-label">run 2</span><span class="bar-track"><span class="bar-fill" style="width:89.4%"></span></span><span class="bar-value">66.5 µs</span></div>
+                  <div class="bar-row"><span class="bar-label">run 3</span><span class="bar-track"><span class="bar-fill" style="width:84.0%"></span></span><span class="bar-value">62.5 µs</span></div>
+                  <div class="bar-row"><span class="bar-label">run 4</span><span class="bar-track"><span class="bar-fill" style="width:82.0%"></span></span><span class="bar-value">61.0 µs</span></div>
+                  <div class="bar-row"><span class="bar-label">run 5</span><span class="bar-track"><span class="bar-fill" style="width:100%"></span></span><span class="bar-value">74.4 µs</span></div>
+                  <p class="perf-table-note">Bars are scaled to the slowest run (74.4 µs).</p>
+                </div>
+                <div class="perf-card">
+                  <h5>Median p50 latency by path, 5 runs</h5>
+                  <p>microseconds · 1,000 samples per run per path · loopback, Windows 11</p>
+                  <div class="bar-row"><span class="bar-label">direct → TLS</span><span class="bar-track"><span class="bar-fill ink" style="width:11.3%"></span></span><span class="bar-value">107 µs</span></div>
+                  <div class="bar-row"><span class="bar-label">proxy · memory</span><span class="bar-track"><span class="bar-fill soft" style="width:52.6%"></span></span><span class="bar-value">498 µs</span></div>
+                  <div class="bar-row"><span class="bar-label">proxy · WAL fsync</span><span class="bar-track"><span class="bar-fill" style="width:100%"></span></span><span class="bar-value">946 µs</span></div>
+                  <div class="bar-row"><span class="bar-label">bad sig · audited</span><span class="bar-track"><span class="bar-fill teal" style="width:84.0%"></span></span><span class="bar-value">795 µs</span></div>
+                  <div class="bar-row"><span class="bar-label">no headers · audited</span><span class="bar-track"><span class="bar-fill soft" style="width:57.5%"></span></span><span class="bar-value">544 µs</span></div>
+                  <p class="perf-table-note">Bars are scaled to the largest median p50 (946 µs, fsynced WAL). Linear scale.</p>
+                </div>
+              </div>
+              <figcaption><strong>Figure 5.</strong> Left: the five release runs of the ML-DSA-65 verification microbenchmark. Right: median-of-five p50 latencies for the five measured request paths from Table 12. The fsynced WAL path is 839 µs above the direct TLS baseline; the in-memory replay path is 391 µs above direct; the WAL adds 448 µs over in-memory replay. These are loopback latency figures on one Windows host, not a throughput benchmark or an operating-system comparison.</figcaption>
+            </figure>
+
+            <p>Taken as medians of p50, the through-proxy acceptance path costs 391 µs more per request than talking to the upstream directly when replay state is in memory (498 vs 107 µs), and 839 µs more when every accepted nonce is written and fsynced to the WAL (946 vs 107 µs). The WAL step accounts for 448 µs of that (946 − 498 µs). Audited bad-signature rejections had a median p50 of 795 µs: they skip the upstream hop but still verify ML-DSA-65 and fsync an audit line. Audited missing-header rejections had a median p50 of 544 µs; they fail before signature verification yet still pay for the audited refusal. These are sequential single-connection measurements on one host with its own fsync cost; no confidence intervals or Linux comparison were measured, and the latency harness panic in the first attempt was not diagnosed.</p>
+
+            <h4 id="findings">8.3 · Security record</h4>
+            <p><code>docs/SECURITY-FINDINGS.md</code> records every finding with its enforcing code and the test that fails if the fix regresses. At this revision the ledger contains 59 rows: 42 <strong>Fixed</strong> (closed and covered by a test), 9 <strong>Partial</strong> (the exploit path is closed but a stated residual remains), and 8 <strong>Open</strong> (not fixed in this codebase and needing external work or a design change). Figure 2's gates and Table 4's code references are the enforcement points the ledger cites; the tests in Table 10 are the live proofs for the harness-visible rows.</p>
+
+            <div class="stat-cards">
+              <div class="stat-card"><strong>42</strong><span>Fixed</span><small>closed with a named regression test in the ledger</small></div>
+              <div class="stat-card"><strong>9</strong><span>Partial</span><small>exploit path closed; stated residual remains</small></div>
+              <div class="stat-card"><strong>8</strong><span>Open</span><small>not fixed here; listed in Table 13</small></div>
+            </div>
+
+            <p>Several fixed rows mark turning points in the design. F1: envelope v1 did not bind method, path, query, or content type, so a signed request could be retargeted; v2 closes this with the seven-field message of equation (1) and has no downgrade. F2: an ambiguous upstream send was once retried; it now answers <code>502 send_ambiguous</code> and is never retried. F3 and F4: nonces were once acknowledged before they were durable, and replay state had no cross-process lock; the WAL now fsyncs before acceptance and holds an exclusive lock. F35: duplicate JSON keys allowed an authorize-one, execute-another parser differential; the strict parser rejects them at every depth after escape decoding. F37 and F38: authorization had no per-key or per-tool narrowing and development mode was the default; revocation now precedes every grant, identity lists can only narrow, and secure mode is the default. F21, F41, F42, and F44 hardened replay across expiry rollover, clock jumps, window changes, and file replacement. F17 fixed a CI timing step whose filter matched zero tests. F45 added the fuzz targets of Table 9.</p>
+
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="Open findings">
+                  <thead><tr><th scope="col">ID</th><th scope="col">Severity</th><th scope="col">Open finding</th><th scope="col">What would close it</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">N1</th><td data-label="Severity">High</td><td data-label="Finding"><code>ml-dsa</code> (RustCrypto FIPS 204 implementation) has no independent audit.</td><td data-label="Closure">External review or an audited ML-DSA backend.</td></tr>
+                    <tr><th scope="row">N4</th><td data-label="Severity">Low</td><td data-label="Finding">Zeroization cannot reach allocator or crate-internal copies of secrets.</td><td data-label="Closure">Locked pages or a secret-handling redesign.</td></tr>
+                    <tr><th scope="row">N5</th><td data-label="Severity">Med</td><td data-label="Finding">By design, the listener is plain HTTP and does not authenticate clients.</td><td data-label="Closure">An authenticating TLS terminator in front of the listener.</td></tr>
+                    <tr><th scope="row">N6</th><td data-label="Severity">Med</td><td data-label="Finding">By design, the policy file is trusted, unsigned input. Secure mode refuses a group/other-writable file on Unix; Windows ACLs and file owner are not checked.</td><td data-label="Closure">Deployment integrity controls or signed policy; Windows ACL checks.</td></tr>
+                    <tr><th scope="row">N7</th><td data-label="Severity">Med</td><td data-label="Finding"><code>rustls</code>, <code>aws-lc-rs</code>, <code>hyper</code>, and <code>axum</code> are not reviewed here.</td><td data-label="Closure">Dependency review; <code>cargo audit</code> already runs on every push.</td></tr>
+                    <tr><th scope="row">N10</th><td data-label="Severity">Med</td><td data-label="Finding">The envelope binds no audience. A key trusted by two proxies can have a request captured at one replayed at the other inside the window, since each proxy keeps its own replay state.</td><td data-label="Closure">An audience field (policy <code>audience</code>, signed) in envelope v3; changes the wire format and every client.</td></tr>
+                    <tr><th scope="row">N11</th><td data-label="Severity">Low</td><td data-label="Finding">On Windows there is no directory sync after rename (F44 is a no-op there) and no ACL check on the policy (N6) or key files.</td><td data-label="Closure">Win32 <code>FlushFileBuffers</code> on a directory handle and ACL checks; these need an OS API or dependency outside <code>#![forbid(unsafe_code)]</code>.</td></tr>
+                    <tr><th scope="row">N12</th><td data-label="Severity">Low</td><td data-label="Finding">Header canonicalization in <code>proxy/enforce.rs</code> (<code>verify_envelope</code>) is not fuzzed directly; only the canonical message it feeds is.</td><td data-label="Closure">A fuzz target taking <code>HeaderMap</code> input.</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 13.</strong> Open findings in <code>docs/SECURITY-FINDINGS.md</code> at v0.5.0. The nine Partial rows (P1–P6, F10, F12, F13) each state a residual in the ledger; examples include HTTP/1.1 framing parsed by <code>hyper</code> before the handler (P1), the <code>/dev/full</code> audit-fail-closed test existing on Linux only (P2), rewrite detection depending on an external anchor (P3), and a best-effort seed wipe (F13/N4).</figcaption>
+            </figure>
+          </section>
+
+          <!-- ============================== 9 LIMITS ============================== -->
+          <section id="limits">
+            <h3><span class="sec-num">09</span> Limits of the evidence</h3>
+            <p>The verified claims of this report are bounded by what the tests and measurements actually exercise. The repository's verification report requires that the following items be stated as unverified rather than as guarantees.</p>
+
+            <div class="callout warn">
+              <p><strong>Dependencies and cryptography.</strong> The correctness and side-channel safety of <code>ml-dsa</code>, <code>aws-lc-rs</code>, and <code>rustls</code> have not been independently reviewed for this project; <code>hyper</code> and <code>axum</code> are likewise unreviewed (N1, N7). <code>cargo audit</code> reported no known vulnerabilities but flagged <code>rustls-pemfile</code> 2.2.0 as unmaintained with no fixed upgrade. The code compares key fingerprints and audit hashes with <code>subtle::ConstantTimeEq</code>, but no timing test measures constant-time behaviour. Passwords, seeds, and secrets are never claimed to be fully zeroized (N4).</p>
+              <p><strong>Durability.</strong> No test proves that <code>sync_data</code> on the replay WAL or audit log survives a power loss. Skipping either sync fails no test; only the weaker ordering is tested — the nonce is present in the WAL file before the <code>200</code> is sent (<code>replay::test_nonce_is_in_wal_before_response</code>). Directory sync after rename runs on Unix only; on Windows it is a no-op (N11).</p>
+            </div>
+
+            <h4>Unverified residuals on this host</h4>
+            <ul>
+              <li><strong>No upstream-byte-before-check observation at the TCP layer.</strong> Tests confirm that the mock upstream receives no HTTP request after a rejection, and that downgrade is blocked before HTTP bytes; no test observes whether a TCP connection is opened earlier (ENVELOPE-V2 §4).</li>
+              <li><strong>Unix and Linux tests are absent from this Windows log.</strong> <code>audit_fail_closed::test_unwritable_audit_sink_fails_closed</code> (Linux, uses <code>/dev/full</code>), <code>policy::tests::secure_policy_writable_by_others_is_refused</code> (Unix), and <code>forged_identity::test_keygen_file_modes_and_no_overwrite</code> (Unix) were not compiled here. Runtime audit-sink failure returning <code>503</code>, <code>0600</code> seed permissions, and the policy writability check are therefore not verified on this host. Windows ACLs on keys or policy and Windows directory durability are unchecked (N6, N11).</li>
+              <li><strong>Fuzzing is a smoke test.</strong> Four targets ran 60 s each (1,301,083 inputs); the audit and replay targets are I/O-bound (4,407 and 4,274 inputs). Header canonicalization in <code>proxy/enforce.rs</code> is not fuzzed directly (N12). This is not a fuzzing campaign or a coverage measurement.</li>
+              <li><strong>Clock rollback is only partly enforced.</strong> A forward jump followed by correction cannot reopen pruned nonces, and a rollback past one window is reported with <code>clock_behind_secs</code>. A clock that is wrong from the first start and never jumps is not detected, and deleting the replay file reopens the gap by design.</li>
+              <li><strong>Trust and deployment gaps.</strong> The listener is plain HTTP with no client authentication (N5); the policy is trusted, unsigned input (N6); there is no keystore or HSM and the seed is a hex file with <code>0600</code> permissions only on Unix (P4); the envelope has no audience field, so a key trusted by two proxies can be replayed at the second proxy inside the freshness window (N10); zeroization is best effort (N4).</li>
+              <li><strong>Audit coverage is rejections only.</strong> Forwarded requests are not logged. The chain is tamper-evident, not tamper-proof: a full rewrite is detected only against an externally stored terminal hash (P3). Without <code>--expect-hash</code>, a consistently rewritten log verifies.</li>
+              <li><strong>HTTP stack and scope.</strong> HTTP/1.1 framing is parsed by <code>hyper</code> before the handler sees the request (P1); client framing headers are never forwarded and bodies are re-framed, but a different HTTP stack would need to re-establish that property. HTTP/2 and HTTP/3 upstream behavior, tool-argument and resource-URI authorization, and response signing are out of scope.</li>
+            </ul>
+
+            <h4>Measurement caveats</h4>
+            <ul>
+              <li><strong>One host, loopback, synthetic load.</strong> Every performance figure comes from a single Windows 11 machine over loopback with pre-signed requests and a mock upstream. Latencies are medians of five runs of 1,000 requests per path; no confidence intervals, no Linux comparison, and no throughput were measured. The fsync cost of this NVMe SSD and Windows filesystem is part of the WAL and audit numbers and will differ elsewhere.</li>
+              <li><strong>One transient harness failure was excluded.</strong> The first latency-harness attempt panicked at <code>latency.rs:99:59</code>; it was not counted and its cause was not investigated. The five reported runs are the successful reruns.</li>
+              <li><strong>Smoke run upstream was intentionally closed.</strong> The end-to-end smoke run proves gates and audit-chain behavior through an audited upstream connect failure; successful forwarding is exercised only against the harness's rustls mock upstream, not a production MCP server. The mock upstream lacks MCP semantics.</li>
+              <li><strong>Counts are host-specific.</strong> 164 passing tests is the Windows count (104 library + 60 harness, with the timing test ignored). Linux CI compiles three additional tests not present here, so Linux totals differ. Three Unix/Linux-only tests are not claimed by this report.</li>
+            </ul>
+
+            <p>These limits do not make the measured claims unusable; they define what a deployment may rely on. Inside the stated trust boundary, and on paths covered by the named tests, q-sentinel fails closed. Outside it — an unaudited ML-DSA implementation, a compromised host or policy file, a remote plain-HTTP listener, a hostile Windows ACL holder, or an operator who does not anchor the audit log — the guarantees stop.</p>
+          </section>
+
+          <!-- ============================== 10 RELATED WORK ============================== -->
+          <section id="related">
+            <h3><span class="sec-num">10</span> Related work</h3>
+            <p><strong>Protection principles and reference monitors.</strong> Saltzer and Schroeder's classic principles of protection [<a href="#ref-saltzer">1</a>] include fail-safe defaults, complete mediation, and least privilege. q-sentinel is a narrow instance of complete mediation: every request routed through it is checked against an immutable policy before the upstream is contacted, and an unrecognised configuration or malformed input causes refusal rather than a permissive fallback. The mediation is intentionally incomplete at the network level — direct client-to-upstream traffic bypasses the proxy, and the listener does not authenticate clients — so the guarantee is only as broad as the deployment's routing.</p>
+            <p><strong>Post-quantum signatures and transport.</strong> ML-DSA is standardised in FIPS 204 [<a href="#ref-fips204">3</a>] and SHA-3 in FIPS 202 [<a href="#ref-fips202">2</a>]. TLS 1.3 [<a href="#ref-tls13">5</a>] provides the upstream record layer; RFC 10024 [<a href="#ref-rfc10024">6</a>] specifies the hybrid group <code>X25519MLKEM768</code> that combines ML-KEM-768 with X25519, and NIST IR 8547 [<a href="#ref-nistpq">12</a>] outlines migration planning. q-sentinel pairs a detached ML-DSA-65 signature on each request with a hard requirement for the hybrid group on new upstream connections, so neither the request binding nor the key exchange rests on a single classical assumption. The project does not claim independent assurance of the libraries implementing these standards (N1, N7), and its TLS check attests only to its own handshake (P6).</p>
+            <p><strong>Agent and MCP security.</strong> The Model Context Protocol [<a href="#ref-mcp">9</a>] exposes tools, resources, and prompts to model hosts over JSON-RPC. OWASP's Top 10 for LLM applications [<a href="#ref-owasp">10</a>] calls out prompt injection and excessive agency as leading risks. q-sentinel does not attempt to detect prompt injection; it constrains what an injected or compromised agent can ask the upstream to do, by binding the exact request, narrowing methods and tools per signing key, and refusing unlisted tools by default. It complements, rather than replaces, upstream sandboxing of tool arguments and outputs.</p>
+            <p><strong>Parsing ambiguity and HTTP framing.</strong> RFC 8259 [<a href="#ref-json">7</a>] says object member names SHOULD be unique, and common parsers resolve duplicates differently. q-sentinel removes the ambiguity before authorization rather than trusting downstream agreement: <code>parse_request</code> rejects duplicate names at every depth after decoding and forwards the very bytes it parsed. At the HTTP layer, RFC 9112 [<a href="#ref-http">4</a>] defines message framing and <code>Connection</code>-nominated hop-by-hop headers; q-sentinel relies on <code>hyper</code> for HTTP/1.1 parsing (P1) and adds its own rejection of conflicting <code>Content-Length</code>, <code>Transfer-Encoding</code> with a body, absolute-form targets, unreadable <code>Connection</code> headers, and oversized or truncated bodies, while never forwarding client framing headers.</p>
+            <p><strong>Tamper-evident audit logs.</strong> Schneier and Kelsey [<a href="#ref-audit">8</a>] argued for hash-chained audit records whose alteration is detectable, and noted the need to anchor or protect the final value against truncation and full rewrite. q-sentinel uses a linear SHA3-256 chain over sequence number, timestamp, event, and detail; each rejection is fsynced before the response. Like any unanchored linear chain, it detects interior edits but not a consistent full rewrite, so <code>audit-check --expect-hash</code> and an externally stored terminal hash are part of the operating model (P3). The page's audit lab demonstrates both properties on seven entries written by the real binary.</p>
+            <p><strong>Policy engines and dependency hygiene.</strong> General-purpose policy engines such as Open Policy Agent [<a href="#ref-opa">14</a>] evaluate rich declarative policies with dynamic updates. q-sentinel deliberately chooses the opposite trade-off: one small TOML policy, strict parsing, validation at startup, no runtime setter, and restart to change anything. For supply-chain checks it runs <code>cargo audit</code> against the RustSec advisory database [<a href="#ref-rustsec">11</a>] in CI and in the dated verification run; that detects published advisories but does not constitute an audit of the dependency code itself.</p>
+          </section>
+
+          <!-- ============================== 11 CONCLUSION ============================== -->
+          <section id="conclusion">
+            <h3><span class="sec-num">11</span> Conclusion</h3>
+            <p>q-sentinel turns the observation that a signed body is not a signed request into a small, testable enforcement boundary for MCP JSON-RPC. Envelope v2 binds method, path, query, content type, timestamp, nonce, and the SHA3-256 digest of the exact forwarded body under ML-DSA-65. Policy is loaded once, defaults to secure mode, and lets revocation override every allowlist and identity. A strict JSON-RPC parser removes duplicate-key and envelope-shape ambiguities before authorization. Replay protection persists a nonce in an fsynced write-ahead log before acceptance and remembers a clock high-water mark so a forward jump followed by a correction cannot reopen forgotten nonces. New upstream connections must negotiate <code>X25519MLKEM768</code>, an ambiguous send is never retried, and every refusal is appended to a SHA3-256 chain before it is answered.</p>
+            <p>The 26 December 2026 run on Windows 11 supports narrow claims about this implementation: 164 tests passed with no failures (104 library and 60 live-socket; one timing test ignored), release tests repeated the 164 passes, the aggregate format/lint/test gate reported <code>RESULT: PASS</code> with non-Linux scope, 1,301,083 fuzz inputs across four targets produced no crash in 60-second smoke runs, and <code>cargo audit</code> found no vulnerabilities and one unmaintained-dependency warning. Warm ML-DSA-65 verification had a median of 62.5 µs/op; median-of-five p50 loopback latencies were 107 µs direct to upstream TLS, 498 µs through the proxy with in-memory replay, 946 µs with an fsynced replay WAL, 795 µs for an audited bad-signature rejection, and 544 µs for an audited missing-header rejection. The security ledger records 42 fixed, 9 partial, and 8 open findings, and the open items — unaudited cryptography dependencies, a plain-HTTP listener, an unsigned policy file, no audience binding, Windows durability and ACL gaps, and missing header-level fuzzing — are stated rather than smoothed over.</p>
+            <p>The work that would most change the guarantee is concrete: an audience field in a future envelope version to stop cross-proxy replay (N10), Win32 directory durability and ACL checks (N11), a header-canonicalization fuzz target (N12), and independent review or an audited backend for ML-DSA (N1). Until then, q-sentinel's claim is deliberately modest and checkable: on the paths this report exercises, a request reaches the upstream only after every gate that can judge it has passed, and every refusal leaves a record that tampering can be detected against.</p>
+          </section>
+
+          <!-- ============================== REFERENCES ============================== -->
+          <section id="references">
+            <h3><span class="sec-num">R</span> References</h3>
+            <ol class="references">
+              <li id="ref-saltzer">J. H. Saltzer and M. D. Schroeder, "The Protection of Information in Computer Systems," <em>Proceedings of the IEEE</em>, vol. 63, no. 9, pp. 1278–1308, Sept. 1975. <a href="https://doi.org/10.1109/PROC.1975.9939">doi:10.1109/PROC.1975.9939</a>.</li>
+              <li id="ref-fips202">National Institute of Standards and Technology, "SHA-3 Standard: Permutation-Based Hash and Extendable-Output Functions," FIPS PUB 202, Aug. 2015. <a href="https://doi.org/10.6028/NIST.FIPS.202">doi:10.6028/NIST.FIPS.202</a>.</li>
+              <li id="ref-fips204">National Institute of Standards and Technology, "Module-Lattice-Based Digital Signature Standard," FIPS PUB 204, Aug. 2024. <a href="https://doi.org/10.6028/NIST.FIPS.204">doi:10.6028/NIST.FIPS.204</a>.</li>
+              <li id="ref-http">R. Fielding, M. Nottingham, and J. Reschke, Eds., "HTTP/1.1," RFC 9112, June 2022. <a href="https://www.rfc-editor.org/rfc/rfc9112">rfc-editor.org/rfc/rfc9112</a>.</li>
+              <li id="ref-tls13">E. Rescorla, "The Transport Layer Security (TLS) Protocol Version 1.3," RFC 9846, July 2026 (obsoletes RFC 8446). <a href="https://www.rfc-editor.org/rfc/rfc9846">rfc-editor.org/rfc/rfc9846</a>.</li>
+              <li id="ref-rfc10024">K. Kwiatkowski, P. Kampanakis, B. E. Westerbaan, and D. Stebila, "Post-Quantum Traditional (PQ/T) Hybrid Key Agreement Mechanisms for TLS 1.3," RFC 10024, Aug. 2026. <a href="https://www.rfc-editor.org/rfc/rfc10024">rfc-editor.org/rfc/rfc10024</a>.</li>
+              <li id="ref-json">T. Bray, Ed., "The JavaScript Object Notation (JSON) Data Interchange Format," RFC 8259, Dec. 2017. <a href="https://www.rfc-editor.org/rfc/rfc8259">rfc-editor.org/rfc/rfc8259</a>.</li>
+              <li id="ref-audit">B. Schneier and J. Kelsey, "Secure Audit Logs to Support Computer Forensics," <em>ACM Transactions on Information and System Security</em>, vol. 2, no. 2, pp. 159–176, May 1999. <a href="https://doi.org/10.1145/317087.317089">doi:10.1145/317087.317089</a>.</li>
+              <li id="ref-mcp">Model Context Protocol, "Specification," 2025. <a href="https://modelcontextprotocol.io/">modelcontextprotocol.io</a>.</li>
+              <li id="ref-owasp">OWASP Foundation, "OWASP Top 10 for Large Language Model Applications," 2025. <a href="https://genai.owasp.org/llm-top-10/">genai.owasp.org/llm-top-10</a>.</li>
+              <li id="ref-rustsec">RustSec, "RustSec Advisory Database" and the <code>cargo-audit</code> tool. <a href="https://rustsec.org/">rustsec.org</a>.</li>
+              <li id="ref-nistpq">National Institute of Standards and Technology, "Transition to Post-Quantum Cryptography Standards," NIST Internal Report 8547 (Initial Public Draft), Nov. 2024. <a href="https://csrc.nist.gov/pubs/ir/8547/ipd">csrc.nist.gov/pubs/ir/8547/ipd</a>.</li>
+              <li id="ref-repo">N. Shiwakoti, "q-sentinel v0.5.0: source, envelope specification, authorization model, threat model, and security ledger," GitHub, commit <code>a141dd1</code>, Dec. 2026. <a href="https://github.com/nirbhontop/q-sentinel">github.com/nirbhontop/q-sentinel</a>.</li>
+              <li id="ref-opa">Open Policy Agent, "Policy Language," Cloud Native Computing Foundation. <a href="https://www.openpolicyagent.org/docs/latest/policy-language/">openpolicyagent.org/docs/latest/policy-language</a>.</li>
+            </ol>
+          </section>
+
+          <!-- ============================== APPENDIX ============================== -->
+          <section id="appendix">
+            <h3><span class="sec-num">A</span> Appendix: reproducibility</h3>
+            <p>The commands below regenerate every measured result in this report on a machine with Rust 1.85 or newer. The raw verification log was kept outside version control as required by <code>VERIFICATION-REPORT.md</code>; the table after the commands pins the exact revision and tool inputs.</p>
+
+            <h4>Commands used on 26 December 2026</h4>
+            <pre class="code-block"><code><span class="c"># aggregate gate: fmt, clippy, tests; writes .verification/last-run.log</span>
+bash scripts/verify.sh
+
+<span class="c"># release-mode tests (2m27s build with fat LTO on the measured host)</span>
+cargo test --release
+
+<span class="c"># ML-DSA-65 verification microbenchmark (5 runs; 200 ops each)</span>
+cargo test --release --lib -- --exact \
+  crypto::sig::tests::verify_cost_is_measured_not_guessed --nocapture
+
+<span class="c"># loopback latency, 1,000 samples per path after 50 warm-ups (5 runs)</span>
+cargo test --release --test adversarial_harness -- --ignored --exact \
+  latency::measure_request_latency --nocapture
+
+<span class="c"># published-advisory scan</span>
+cargo audit
+
+<span class="c"># fuzzing: MSVC ASan runtime directory on PATH; 60 s budget per target</span>
+cargo +nightly-2026-12-01 fuzz run envelope corpus/envelope seeds/envelope -- -max_total_time=60
+cargo +nightly-2026-12-01 fuzz run jsonrpc_authorize corpus/jsonrpc_authorize seeds/jsonrpc_authorize -- -max_total_time=60
+cargo +nightly-2026-12-01 fuzz run replay_wal corpus/replay_wal seeds/replay_wal -- -max_total_time=60
+cargo +nightly-2026-12-01 fuzz run audit_verify corpus/audit_verify seeds/audit_verify -- -max_total_time=60</code></pre>
+
+            <h4>Smoke-run policy excerpt</h4>
+            <p>The end-to-end smoke run used a secure-mode policy derived from <code>policy.example.toml</code>. The keys that matter for reproducing Table 11 are shown below; omitted keys kept their example defaults (<code>max_body_bytes = 2097152</code>, <code>max_replay_entries = 100000</code>, <code>replay_window_secs = 300</code>, and the standard MCP method list).</p>
+            <pre class="code-block"><code>schema_version = 1
+deployment_mode = "secure"
+require_ml_dsa = true
+allow_classical_fallback = false
+audit_fail_closed = true
+replay_window_secs = 300
+replay_state_path = "state/replay.jsonl"
+
+[[identity]]
+name = "agent-1"
+key_sha3 = "fada566b4b7150f2c7e4cd7b34d181cf61bed0514873256385ad97ff77ac26bf"
+allowed_methods = ["initialize", "notifications/initialized", "ping", "tools/list", "tools/call"]
+allowed_tools = ["ping", "search"]
+
+<span class="c"># proxy invoked with:</span>
+<span class="c">#   q-sentinel proxy --policy policy.toml --listen 127.0.0.1:18443 \</span>
+<span class="c">#     --upstream https://127.0.0.1:9 --audit-log audit.jsonl</span></code></pre>
+
+            <h4>Artifact manifest and anchor check</h4>
+            <figure class="study-table">
+              <div class="table-wrap">
+                <table aria-label="Artifact manifest">
+                  <thead><tr><th scope="col">Item</th><th scope="col">Value</th></tr></thead>
+                  <tbody>
+                    <tr><th scope="row">Commit</th><td data-label="Value"><code>a141dd151c9c8669b8e7a276bd3f9df06701269</code></td></tr>
+                    <tr><th scope="row">Tree</th><td data-label="Value"><code>bb1a43a9abc2e2244f09fda8a9b18e298f22c431</code> (<code>git_dirty: no</code>)</td></tr>
+                    <tr><th scope="row">Cargo.lock SHA-256</th><td data-label="Value"><code>b359fa92ef4479b0149e2c3d15be213a6cb97a2c5c4b5676f85d35eeb8a043ea</code></td></tr>
+                    <tr><th scope="row">Verification timestamp</th><td data-label="Value"><code>2026-12-26T05:15:21Z</code> (non-Linux scope)</td></tr>
+                    <tr><th scope="row">Toolchain</th><td data-label="Value">rustc 1.100.1 (<code>20ddd0171 2026-11-25</code>) · cargo 1.100.1 (<code>3acc79c0e 2026-11-05</code>)</td></tr>
+                    <tr><th scope="row">Host</th><td data-label="Value">Windows 11 x86_64 · <code>MINGW64_NT-10.0-26300 3.6.10-5a1665c8.x86_64</code> · Intel Core i7-13650HX (14C/20T) · 16 GiB RAM · NVMe SSD</td></tr>
+                    <tr><th scope="row">Smoke-run key fingerprint</th><td data-label="Value"><code>fada566b4b7150f2c7e4cd7b34d181cf61bed0514873256385ad97ff77ac26bf</code></td></tr>
+                    <tr><th scope="row">Audit anchor (7 entries)</th><td data-label="Value"><code>fa004b596f47451828d6997a83171d7ed80b96f5ed89f29dfa3fb806d5207ce8</code></td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <figcaption><strong>Table 14.</strong> Revision, toolchain, host, and smoke-run identifiers for the measurements in §8. The full 7-entry audit log is embedded in Figure 4.</figcaption>
+            </figure>
+
+            <pre class="code-block"><code>$ q-sentinel audit-check --log audit.jsonl \
+    --expect-hash fa004b596f47451828d6997a83171d7ed80b96f5ed89f29dfa3fb806d5207ce8
+audit chain OK: 7 entries
+last hash: fa004b596f47451828d6997a83171d7ed80b96f5ed89f29dfa3fb806d5207ce8</code></pre>
+            <p class="table-note">The anchor above is the value printed by <code>audit-check</code> for the smoke-run log and was then supplied back through <code>--expect-hash</code>; in a real deployment it must be recorded somewhere the log's attacker cannot rewrite. The PDF version of this report is generated from the same page source.</p>
+          </section>
+        </div>
+      </div>
+    </article>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div>
+        <a class="footer-brand" href="./index.html">
+          <svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="7" fill="#c7c1ff"/><path d="M5.5 16h5.2l2.5-6 3.8 12 2.5-6h7" stroke="#151517" stroke-width="2.2" stroke-linecap="square"/></svg>
+          q-sentinel
+        </a>
+        <p class="footer-blurb">Fail-closed local enforcement for MCP JSON-RPC. Field report QS-05, v0.5.0, 26 December 2026.</p>
+      </div>
+      <div class="footer-cols">
+        <div class="footer-col">
+          <strong>Report</strong>
+          <a href="./index.html">Overview</a>
+          <a href="./q-sentinel-paper.pdf" target="_blank" rel="noopener">Open the PDF</a>
+          <a href="#evaluation">Verification results</a>
+          <a href="#appendix">Reproducibility</a>
+        </div>
+        <div class="footer-col">
+          <strong>Project</strong>
+          <a href="https://github.com/nirbhontop/q-sentinel">GitHub repository ↗</a>
+          <a href="https://github.com/nirbhontop/q-sentinel/releases/tag/v0.5.0">Release v0.5.0 ↗</a>
+          <a href="https://github.com/nirbhontop/q-sentinel/blob/main/docs/ENVELOPE-V2.md">Envelope v2 spec ↗</a>
+          <a href="https://github.com/nirbhontop/q-sentinel/blob/main/docs/SECURITY-FINDINGS.md">Security ledger ↗</a>
+        </div>
+        <div class="footer-col">
+          <strong>Interact</strong>
+          <a href="./index.html#tamper">Inspection console</a>
+          <a href="./index.html#tracer">Pipeline tracer</a>
+          <a href="./index.html#envelope-explorer">Envelope explorer</a>
+          <a href="./index.html#replay-explorer">Replay timeline</a>
+          <a href="./index.html#audit-explorer">Audit-chain lab</a>
+        </div>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>© 2026 q-sentinel · MIT license · Designed &amp; built by <a href="https://github.com/nirbhontop">nirbhontop</a></span>
+      <span>Measured 26 December 2026 · commit a141dd1 · Windows 11 x86_64</span>
+    </div>
+  </footer>
+</body>
+</html>

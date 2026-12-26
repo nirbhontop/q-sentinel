@@ -1,140 +1,538 @@
 <!doctype html>
 <html lang="en">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>q-sentinel: enforce policy on agent traffic</title>
-<meta name="description" content="Fail-closed local proxy and ML-DSA-65 envelope verifier for MCP JSON-RPC traffic.">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@900&family=IBM+Plex+Mono:wght@400;500;700&family=Manrope:wght@400;500;700;800&display=swap" rel="stylesheet">
-<style>
-body{margin:0;background:#e5e3dc}
-a{color:inherit;text-decoration:none}
-button{background:none;border:0;padding:0;color:inherit;font:inherit;cursor:pointer}
-.nav a{padding:8px 0;color:#585852}.nav a:hover{color:#141414;text-decoration:underline;text-underline-offset:5px}
-.btn{display:inline-flex;align-items:center;justify-content:space-between;gap:16px;min-height:44px;padding:11px 16px;background:#141414;color:#fff;font:400 12px/1.4 'IBM Plex Mono',monospace}
-.btn:hover{background:#585852}
-.tl{display:inline-flex;align-items:center;min-height:38px;padding:6px 0;border-bottom:1px solid #bdbbb3;font:400 12px/1.4 'IBM Plex Mono',monospace}
-.tl:hover{border-color:#141414}
-.tabs button:hover{text-decoration:underline;text-underline-offset:4px}
-button:focus-visible,a:focus-visible{outline:2px solid #141414;outline-offset:2px}
-pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
-.sec{padding:clamp(55px,7vw,100px) clamp(20px,5vw,80px);border-top:1px solid #bdbbb3}
-.w{width:min(100%,1440px);margin-inline:auto}
-.k{font:400 12px/1.4 'IBM Plex Mono',monospace;color:#585852}
-.h2{font:800 clamp(31px,4.4vw,60px)/1.08 'Manrope',Arial,sans-serif;letter-spacing:-.04em;margin:0}
-.h3{font:800 clamp(25px,3vw,40px)/1.1 'Manrope',Arial,sans-serif;letter-spacing:-.04em;margin:0}
-.m11{font:400 11px/1.6 'IBM Plex Mono',monospace}
-.note{font-size:12px;line-height:1.6;color:#585852}
-.stat{display:block;font:800 clamp(22px,3.1vw,45px)/1.05 'Manrope',Arial,sans-serif;letter-spacing:-.045em}
-.card{flex:0 0 clamp(300px,38vw,520px);box-sizing:border-box;padding:clamp(20px,3vw,40px);border:1px solid #bdbbb3;margin-right:-1px;background:#eeece6}
-.card pre{min-height:90px;padding-block:18px;border-block:1px solid #bdbbb3;font:400 11px/1.8 'IBM Plex Mono',monospace}
-.arch{padding:clamp(20px,3vw,32px);border:1px solid #bdbbb3;margin:0 -1px -1px 0;background:#eeece6}
-.code{background:#141414;color:#eeece6;padding:22px;font:400 12px/1.8 'IBM Plex Mono',monospace}
-</style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>q-sentinel — Enforce policy on agent traffic | Field report QS-05</title>
+  <meta name="description" content="q-sentinel v0.5.0: a fail-closed local proxy and ML-DSA-65 envelope verifier for MCP JSON-RPC traffic. Interactive labs, measured results, and the full field report.">
+  <meta name="theme-color" content="#f7f7f3">
+  <meta property="og:title" content="q-sentinel — Enforce policy on agent traffic">
+  <meta property="og:description" content="Fail-closed ML-DSA-65 envelope verification, durable replay protection and an audited gate for MCP JSON-RPC traffic. Field report QS-05, v0.5.0.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://q-sentinel-mcp.vercel.app/">
+  <link rel="icon" href="./assets/mark.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@400..800&family=DM+Sans:opsz,wght@9..40,400..700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./assets/site.css">
+  <script src="./assets/sha3.js" defer></script>
+  <script src="./assets/site.js" defer></script>
 </head>
 <body>
-<div id="app"></div>
-<script>
-const TPL = "\n\n<div style=\"background:#e5e3dc;color:#141414;font:16px/1.5 'Manrope',Arial,sans-serif;min-height:100vh\">\n\n<header style=\"position:sticky;top:0;z-index:50;min-height:72px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px 32px;padding:10px clamp(20px,5vw,80px);border-bottom:1px solid #bdbbb3;background:#e5e3dc\">\n<a href=\"#top\" style=\"display:inline-flex;align-items:center;gap:10px;font:700 12px/1.15 'Manrope',Arial,sans-serif;letter-spacing:.04em\">\n<svg width=\"32\" height=\"32\" viewBox=\"0 0 32 32\" fill=\"none\" stroke=\"#141414\" stroke-width=\"1.5\" aria-hidden=\"true\"><rect x=\"3\" y=\"3\" width=\"26\" height=\"26\"/><path d=\"M3 16h8l3-6 4 12 3-6h8\"/></svg>\nQ-SENTINEL</a>\n<nav class=\"nav\" aria-label=\"Main navigation\" style=\"display:flex;flex-wrap:wrap;gap:6px 28px;font:400 12px/1.4 'IBM Plex Mono',monospace\">\n<a href=\"#gates\">Gates</a><a href=\"#pipeline\">Pipeline</a><a href=\"#perf\">Performance</a><a href=\"#start\">Get started</a>\n</nav>\n</header>\n\n<main id=\"top\">\n\n<section style=\"width:min(100%,1440px);margin-inline:auto;padding:43px clamp(20px,5vw,80px) 32px;box-sizing:border-box\">\n<span class=\"k\" style=\"display:block;margin-bottom:14px\">Security system / Rust</span>\n<h1 style=\"margin:12px 0 23px;font:900 clamp(78px,20vw,310px)/.89 'Barlow Condensed',Impact,'Arial Narrow',sans-serif;letter-spacing:-.02em\">SENTINEL</h1>\n<div style=\"display:flex;flex-wrap:wrap;gap:20px 40px;align-items:flex-start\">\n<h2 style=\"flex:1 1 420px;margin:0;font:800 clamp(34px,5vw,69px)/1.04 'Manrope',Arial,sans-serif;letter-spacing:-.045em\"><span>Enforce policy</span> <span style=\"display:block\">on agent traffic.</span></h2>\n<div style=\"flex:0.7 1 320px\">\n<p style=\"margin:0 0 15px\">q-sentinel is a local enforcing proxy and ML-DSA-65 envelope verifier for MCP JSON-RPC. It loads one policy at startup and drops any request that weakens it, fails verification, replays a nonce, calls a method or tool its key is not granted, or downgrades the upstream TLS group. Secure mode is the default.</p>\n<div style=\"display:flex;flex-wrap:wrap;gap:16px 24px;align-items:center\">\n<a class=\"btn\" href=\"https://github.com/nirbhontop/q-sentinel\">Read the source <span aria-hidden=\"true\">\u2197</span></a>\n<a class=\"tl\" href=\"#start\">Download v0.5.0</a>\n</div>\n</div>\n</div>\n\n<div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;border-block:1px solid #bdbbb3;padding-block:15px;margin-top:24px\">\n<div><strong class=\"stat\">46 \u00b5s</strong><span class=\"m11\" style=\"display:block;margin-top:7px;color:#585852\">per ML-DSA-65 verification</span><span class=\"m11\" style=\"display:block;color:#585852\">CI Linux runner, release build</span></div>\n<div><strong class=\"stat\">167</strong><span class=\"m11\" style=\"display:block;margin-top:7px;color:#585852\">passing tests</span><span class=\"m11\" style=\"display:block;color:#585852\">105 unit / 62 adversarial socket (Linux CI)</span></div>\n<div><strong class=\"stat\">0</strong><span class=\"m11\" style=\"display:block;margin-top:7px;color:#585852\">retries after a failed send</span><span class=\"m11\" style=\"display:block;color:#585852\">ambiguity is reported, not repeated</span></div>\n</div>\n<p class=\"note\" style=\"margin:10px 0 0\">Verification time is one CI run on a GitHub Linux runner with fat LTO. On the Windows machine below it measured 104\u2013153 \u00b5s. These are single timings, not a throughput claim for your hardware. <a href=\"https://github.com/nirbhontop/q-sentinel\" style=\"text-decoration:underline;text-underline-offset:3px\">Read the repository</a>.</p>\n\n<div style=\"margin-top:25px;display:grid;gap:9px\">\n<div class=\"m11\" style=\"display:flex;justify-content:space-between;gap:12px\"><span>Agent traffic</span><span>Verified requests</span></div>\n<svg viewBox=\"0 0 1200 120\" preserveAspectRatio=\"none\" style=\"width:100%;height:110px;display:block\" fill=\"none\" stroke=\"#141414\" stroke-width=\"1.2\" vector-effect=\"non-scaling-stroke\" aria-hidden=\"true\">\n<path d=\"M0 20 H380 L420 60 H640\"/><path d=\"M0 60 H420\"/><path d=\"M0 100 H380 L420 60\"/>\n<rect x=\"640\" y=\"30\" width=\"120\" height=\"60\" fill=\"#eeece6\"/><path d=\"M670 60 l14 14 l28 -30\"/>\n<path d=\"M760 60 H1200\"/>\n</svg>\n</div>\n</section>\n\n<section class=\"sec\" id=\"inspector\"><div class=\"w\">\n<div style=\"margin-bottom:28px\"><h2 class=\"h2\">What gets enforced.</h2></div>\n<div class=\"m11\" style=\"display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px 20px;padding-bottom:16px;border-bottom:1px solid #bdbbb3\"><span>Policy inspector</span><span style=\"color:#585852\">Examples from policy.toml</span></div>\n<div class=\"tabs\" role=\"tablist\" aria-label=\"Rule to inspect\" style=\"display:flex;flex-wrap:wrap;gap:4px;margin-top:18px;border:1px solid #bdbbb3;padding:4px;width:fit-content;max-width:100%\">\n<sc-for list=\"{{rules}}\" as=\"r\" hint-placeholder-count=\"5\">\n<button role=\"tab\" aria-selected=\"{{ r.on }}\" onClick=\"{{ r.pick }}\" style=\"padding:12px;font:400 12px/1.4 'IBM Plex Mono',monospace;background:{{r.bg}};color:{{r.fg}}\">{{r.name}}</button>\n</sc-for>\n</div>\n<div style=\"display:flex;flex-wrap:wrap;gap:30px 60px;padding-block:36px\">\n<div style=\"flex:1 1 320px;min-width:0\">\n<span class=\"k\">{{rule.tag}}</span>\n<h3 class=\"h3\" style=\"margin:12px 0 16px;font-size:clamp(24px,2.6vw,34px)\">{{rule.title}}</h3>\n<p style=\"margin:0 0 18px;font-size:15px\">{{rule.body}}</p>\n<ol style=\"margin:0;padding-left:22px;font-size:14px;line-height:1.8\"><sc-for list=\"{{rule.steps}}\" as=\"s\" hint-placeholder-count=\"3\"><li>{{s}}</li></sc-for></ol>\n</div>\n<div style=\"flex:1 1 320px;min-width:0;display:flex;flex-direction:column;gap:14px\">\n<div class=\"m11\" style=\"display:flex;justify-content:space-between\"><span>Request</span><span>Decision</span></div>\n<pre class=\"code\">{{rule.code}}</pre>\n</div>\n</div>\n<div style=\"display:flex;flex-wrap:wrap;gap:20px 60px;border-top:1px solid #bdbbb3;padding-top:20px\" aria-live=\"polite\">\n<div style=\"flex:1 1 280px\"><strong style=\"display:block;font:800 clamp(24px,3vw,36px)/1.1 'Manrope',Arial,sans-serif;letter-spacing:-.04em\">{{rule.stat}}</strong><span class=\"m11\" style=\"display:block;margin-top:8px;color:#585852\">{{rule.statLabel}}</span></div>\n<p style=\"flex:1 1 280px;margin:0;font-size:13px\">Every rejection is appended to a SHA3-256 hash-chained audit log and synced before the response is sent.</p>\n</div>\n</div></section>\n\n<section class=\"sec\" id=\"gates\"><div class=\"w\">\n<div style=\"margin-bottom:28px\"><h2 class=\"h2\">Three gates of verification.</h2></div>\n<p style=\"margin:0 0 20px;font-size:14px\" id=\"gi\">Choose an example to trace q-sentinel's resolution order.</p>\n<ol aria-describedby=\"gi\" style=\"list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:clamp(16px,3vw,42px)\">\n<sc-for list=\"{{gates}}\" as=\"g\" hint-placeholder-count=\"3\">\n<li style=\"padding:0 0 18px;border-top:2px solid {{g.line}}\">\n<h3 style=\"margin:0\"><button type=\"button\" aria-pressed=\"{{ g.on }}\" onClick=\"{{ g.pick }}\" style=\"display:block;width:100%;text-align:left;padding:14px 0 10px\">\n<span class=\"m11\" style=\"display:flex;justify-content:space-between;gap:8px;margin-bottom:12px;color:{{g.tc}}\"><span>Gate {{g.n}}</span><span style=\"text-decoration:underline;text-underline-offset:4px\">{{g.state}}</span></span>\n<span style=\"display:block;font:800 clamp(22px,2.6vw,32px)/1.1 'Manrope',Arial,sans-serif;letter-spacing:-.04em\">{{g.name}}</span></button></h3>\n<p style=\"margin:0;font-size:14px\">{{g.blurb}}</p>\n</li>\n</sc-for>\n</ol>\n<div style=\"margin-top:34px\">\n<div style=\"position:relative;height:18px;margin:0 6px\" aria-hidden=\"true\">\n<span style=\"position:absolute;left:0;right:0;top:8px;height:1px;background:#bdbbb3\"></span>\n<span style=\"position:absolute;left:0;top:7px;height:3px;background:#141414;width:{{inkW}}\"></span>\n<sc-for list=\"{{nodes}}\" as=\"nd\" hint-placeholder-count=\"3\"><span style=\"position:absolute;top:3px;left:{{nd.left}};width:11px;height:11px;margin-left:-5px;border:1px solid #141414;background:{{nd.bg}}\"></span></sc-for>\n</div>\n<ol style=\"display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin:12px 0 22px;padding:0;list-style:none;font:11px/1.6 'IBM Plex Mono',monospace;color:#585852\">\n<sc-for list=\"{{checks}}\" as=\"c\" hint-placeholder-count=\"3\"><li style=\"text-align:{{c.align}}\"><span style=\"display:block\">{{c.k}}</span><strong style=\"display:block;font-weight:{{c.fw}};color:{{c.col}}\">{{c.v}}</strong></li></sc-for>\n</ol>\n</div>\n<div style=\"display:flex;flex-wrap:wrap;gap:24px;align-items:flex-start;padding:clamp(18px,3vw,30px);border:1px solid #bdbbb3;background:#eeece6\" aria-live=\"polite\">\n<div style=\"flex:1 1 380px;min-height:110px\">\n<h3 style=\"margin:0 0 9px;font:800 clamp(22px,2.6vw,34px)/1.15 'Manrope',Arial,sans-serif;letter-spacing:-.045em\">{{gate.title}}</h3>\n<p style=\"margin:0;max-width:62ch;font-size:14px\">{{gate.body}}</p>\n</div>\n<div style=\"flex:0 1 200px\"><strong style=\"display:block;font:800 clamp(24px,3vw,36px)/1.1 'Manrope',Arial,sans-serif;letter-spacing:-.04em\">{{gate.stat}}</strong><span class=\"m11\" style=\"display:block;margin-top:8px;color:#585852\">{{gate.statLabel}}</span></div>\n</div>\n<p class=\"note\" style=\"margin:12px 0 0\">These examples illustrate the architecture. Run the CLI below to try it. Timings exclude upstream tool calls.</p>\n</div></section>\n\n<section id=\"pipeline\" style=\"border-top:1px solid #bdbbb3;padding-block:clamp(55px,7vw,100px)\">\n<div style=\"width:min(100%,1440px);margin-inline:auto;padding-inline:clamp(20px,5vw,80px);box-sizing:border-box;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:28px\">\n<h2 class=\"h2\">How q-sentinel judges a request.</h2><span class=\"k\">The verification pipeline</span></div>\n<ol style=\"list-style:none;margin:0;padding:0 clamp(20px,5vw,80px);display:flex;overflow-x:auto\">\n<li class=\"card\"><div class=\"m11\">01</div><h3 class=\"h3\" style=\"margin:32px 24px 24px 0\">Reject early</h3><pre>X-Skip-Verify  \u2192 403\n/not-allowed   \u2192 403\nbody &gt; max     \u2192 413</pre><p style=\"margin:25px 0 0;font-size:14px\">Override headers, smuggling-shaped framing, absolute-form targets and oversized bodies are judged before any cryptography runs.</p></li>\n<li class=\"card\"><div class=\"m11\">02</div><h3 class=\"h3\" style=\"margin:32px 24px 24px 0\">Check the key</h3><pre>sha3(pubkey) \u2192 fingerprint\nrevoked? \u2192 reject\nallowed? \u2192 continue</pre><p style=\"margin:25px 0 0;font-size:14px\">The key fingerprint is checked against the revocation list first. Revocation always wins over the allowlist.</p></li>\n<li class=\"card\"><div class=\"m11\">03</div><h3 class=\"h3\" style=\"margin:32px 24px 24px 0\">Verify, remember, authorize</h3><pre>ML-DSA-65 verify(envelope v2)\nnonce \u2192 WAL \u2192 fsync\nparse once \u2192 method, tool</pre><p style=\"margin:25px 0 0;font-size:14px\">The signature binds method, path, query, content type, time, nonce and body digest. The nonce is durable before the request is accepted. The body is parsed once, strictly, and the signer\u2019s identity must be granted the method and, for tools/call, the tool.</p></li>\n<li class=\"card\"><div class=\"m11\">04</div><h3 class=\"h3\" style=\"margin:32px 24px 24px 0\">Forward safely</h3><pre>TLS 1.3 \u2192 X25519MLKEM768\nsend \u2192 never retried</pre><p style=\"margin:25px 0 0;font-size:14px\">Each new upstream connection must negotiate the post-quantum group. A downgrade closes the socket before one HTTP byte is sent.</p></li>\n</ol>\n</section>\n\n<section class=\"sec\" id=\"perf\"><div class=\"w\">\n<div style=\"margin-bottom:28px\"><h2 class=\"h2\">Latency and measurement scope.</h2></div>\n<div style=\"border:1px solid #bdbbb3;background:#eeece6;padding:clamp(18px,3vw,30px);overflow-x:auto\">\n<h3 style=\"margin:0 0 18px;font:800 22px/1.2 'Manrope',Arial,sans-serif;letter-spacing:-.03em\">ML-DSA-65 verification, one request envelope</h3>\n<table style=\"width:100%;min-width:520px;border-collapse:collapse\">\n<thead><tr class=\"m11\" style=\"text-align:left;color:#585852\"><th style=\"padding:10px 0;font-weight:400\">Build</th><th style=\"font-weight:400\">\u00b5s per verify</th><th style=\"font-weight:400\">Reduction</th></tr></thead>\n<tbody style=\"font:400 13px/1.6 'IBM Plex Mono',monospace\">\n<tr style=\"border-top:1px solid #bdbbb3\"><td style=\"padding:12px 0\">v0.3.0 baseline</td><td>237</td><td>n/a</td></tr>\n<tr style=\"border-top:1px solid #bdbbb3\"><td style=\"padding:12px 0\">+ decoded verifying-key cache</td><td>183</td><td><strong>23%</strong></td></tr>\n<tr style=\"border-top:1px solid #bdbbb3\"><td style=\"padding:12px 0\">+ fat LTO release profile</td><td>103</td><td><strong>57%</strong></td></tr>\n<tr style=\"border-top:1px solid #bdbbb3\"><td style=\"padding:12px 0\">v0.4.3, re-measured (3 runs; CI Linux runner 81.2)</td><td>75\u201381</td><td><strong>66\u201368%</strong></td></tr>\n<tr style=\"border-top:1px solid #bdbbb3\"><td style=\"padding:12px 0\">v0.5.0, verify code unchanged (6 runs in a slower session; CI Linux runner 46.3)</td><td>104\u2013153</td><td>n/a</td></tr>\n</tbody></table>\n</div>\n<div style=\"margin-top:18px;border:1px solid #bdbbb3;padding:clamp(18px,3vw,30px)\">\n<div class=\"m11\" style=\"display:flex;justify-content:space-between;margin-bottom:16px\"><span>verify bench</span><span>\u00b5s per op, lower is better</span></div>\n<div style=\"display:grid;gap:14px\">\n<div><div class=\"m11\" style=\"display:flex;justify-content:space-between\"><span>baseline</span><span>237</span></div><div style=\"height:14px;background:#d9d7cf;margin-top:6px\"><div style=\"width:100%;height:100%;background:#585852\"></div></div></div>\n<div><div class=\"m11\" style=\"display:flex;justify-content:space-between\"><span>+ key cache</span><span>183</span></div><div style=\"height:14px;background:#d9d7cf;margin-top:6px\"><div style=\"width:77%;height:100%;background:#585852\"></div></div></div>\n<div><div class=\"m11\" style=\"display:flex;justify-content:space-between\"><span>+ fat LTO</span><span>103</span></div><div style=\"height:14px;background:#d9d7cf;margin-top:6px\"><div style=\"width:43%;height:100%;background:#585852\"></div></div></div>\n<div><div class=\"m11\" style=\"display:flex;justify-content:space-between\"><span>v0.4.3</span><span>75\u201381</span></div><div style=\"height:14px;background:#d9d7cf;margin-top:6px\"><div style=\"width:34%;height:100%;background:#141414\"></div></div></div>\n</div></div>\n<div style=\"margin-top:18px;border:1px solid #bdbbb3;background:#eeece6;padding:clamp(18px,3vw,30px);overflow-x:auto\">\n<h3 style=\"margin:0 0 6px;font:800 22px/1.2 'Manrope',Arial,sans-serif;letter-spacing:-.03em\">End-to-end request latency, v0.5.0 against v0.4.3</h3>\n<p class=\"m11\" style=\"margin:0 0 18px;color:#585852\">1,000 sequential pre-signed requests per row over keep-alive, after 50 warm-up. Loopback only, release build, Windows 11, i7-13650HX, NVMe SSD. Both versions were built and run twice in the same session, and ranges span the two runs. This session ran about twice as slow as the v0.4.3 release measurement (direct p50 was 62\u2013128 \u00b5s then), so compare the columns with each other. Not a network deployment.</p>\n<table style=\"width:100%;min-width:640px;border-collapse:collapse\">\n<thead><tr class=\"m11\" style=\"text-align:left;color:#585852\"><th style=\"padding:10px 0;font-weight:400\">Path</th><th style=\"font-weight:400\">v0.4.3 p50 \u00b5s</th><th style=\"font-weight:400\">v0.5.0 p50 \u00b5s</th><th style=\"font-weight:400\">v0.5.0 p99 \u00b5s</th></tr></thead>\n<tbody style=\"font:400 13px/1.6 'IBM Plex Mono',monospace\">\n<tr style=\"border-top:1px solid #bdbbb3\"><td style=\"padding:12px 0\">Direct TLS to upstream, no proxy</td><td>175\u2013191</td><td>187\u2013216</td><td>262\u2013455</td></tr>\n<tr style=\"border-top:1px solid #bdbbb3\"><td style=\"padding:12px 0\">Accepted, in-memory replay</td><td>738\u2013755</td><td>758\u2013780</td><td>1054\u20132061</td></tr>\n<tr style=\"border-top:1px solid #bdbbb3\"><td style=\"padding:12px 0\">Accepted, fsynced replay WAL</td><td>1281\u20131288</td><td>1300\u20131307</td><td>1718\u20131873</td></tr>\n<tr style=\"border-top:1px solid #bdbbb3\"><td style=\"padding:12px 0\">Rejected, bad signature (audited, fsynced)</td><td>1051\u20131064</td><td>1050\u20131070</td><td>1484\u20132434</td></tr>\n<tr style=\"border-top:1px solid #bdbbb3\"><td style=\"padding:12px 0\">Rejected, missing headers (audited, fsynced)</td><td>754\u2013778</td><td>746\u2013747</td><td>1154\u20131175</td></tr>\n</tbody></table>\n<p class=\"note\" style=\"margin:14px 0 0\">The strict parse, content-type check, per-identity authorization and replay high-water mark added in v0.5.0 cost nothing visible above run-to-run noise. Every rejection fsyncs its audit entry before answering, so a forged request costs more than an accepted one with in-memory replay. The fsynced WAL adds about 0.5 ms per accept on this disk.</p>\n</div>\n<div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;border-block:1px solid #bdbbb3;padding-block:15px;margin-top:18px\">\n<div><strong class=\"stat\">1 fsync</strong><span class=\"m11\" style=\"display:block;margin-top:7px;color:#585852\">covers all concurrent audit and nonce appends</span></div>\n<div><strong class=\"stat\">Off-reactor</strong><span class=\"m11\" style=\"display:block;margin-top:7px;color:#585852\">disk writes run on the blocking pool</span></div>\n<div><strong class=\"stat\">64 keys</strong><span class=\"m11\" style=\"display:block;margin-top:7px;color:#585852\">bounded cache of decoded public keys</span></div>\n</div>\n<p class=\"note\" style=\"margin:14px 0\">800 durable nonces from 16 threads took 1.03\u20131.51 s across six v0.5.0 runs on this NVMe disk, in the same slower session (v0.4.3 in that session: 1.10\u20131.43 s; at its release: 271\u2013423 ms). Group commit covers concurrent appends with one fsync. Benefit depends on how costly an fsync is on your disk.</p>\n<div class=\"m11\" style=\"margin-bottom:8px\">Reproduce</div>\n<pre class=\"code\">cargo build --release\ncargo test --release --lib -- --nocapture verify_cost\ncargo test --release --test adversarial_harness -- --ignored --exact latency::measure_request_latency --nocapture</pre>\n</div></section>\n\n<section class=\"sec\"><div class=\"w\">\n<div style=\"margin-bottom:28px\"><h2 class=\"h2\">q-sentinel architecture.</h2></div>\n<div style=\"display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr))\">\n<div class=\"arch\"><div class=\"m11\">src/policy/</div><h3 class=\"h3\" style=\"margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)\">Immutable policy</h3><p style=\"margin:0;font-size:14px\">Strict TOML, unknown keys rejected, private read-only fields. Secure by default, with per-identity method and tool lists that can only narrow the global ones. No header or upstream response can mutate it.</p></div>\n<div class=\"arch\"><div class=\"m11\">src/crypto/</div><h3 class=\"h3\" style=\"margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)\">Bounded replay guard</h3><p style=\"margin:0;font-size:14px\">Hard-capped nonce cache with a locked, fsynced write-ahead log that fails closed on corruption, and a persisted clock high-water mark so a clock jump cannot reopen spent nonces.</p></div>\n<div class=\"arch\"><div class=\"m11\">jsonrpc.rs</div><h3 class=\"h3\" style=\"margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)\">One strict parse</h3><p style=\"margin:0;font-size:14px\">Duplicate keys are rejected at any depth, so the proxy and the upstream cannot read two different requests from one body.</p></div>\n<div class=\"arch\"><div class=\"m11\">fuzz/</div><h3 class=\"h3\" style=\"margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)\">Property fuzzing</h3><p style=\"margin:0;font-size:14px\">Four cargo-fuzz targets check parser agreement, envelope structure, replay-state restarts and audit appends. CI runs each for 60 s.</p></div>\n<div class=\"arch\"><div class=\"m11\">audit.rs</div><h3 class=\"h3\" style=\"margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)\">Hash-chained audit</h3><p style=\"margin:0;font-size:14px\">Every rejection is a chained SHA3-256 JSONL line. An external anchor detects a fully recomputed rewrite.</p></div>\n<div class=\"arch\"><div class=\"m11\">src/proxy/</div><h3 class=\"h3\" style=\"margin:24px 0 14px;font-size:clamp(22px,2.4vw,30px)\">Bounded transport</h3><p style=\"margin:0;font-size:14px\">Pooled upstream connections, stream byte and idle limits, and Prometheus metrics gated to loopback.</p></div>\n</div>\n</div></section>\n\n<section class=\"sec\"><div class=\"w\" style=\"display:flex;flex-wrap:wrap;gap:30px 60px;align-items:flex-start\">\n<div style=\"flex:1 1 300px\"><h2 class=\"h2\">Verification.</h2></div>\n<div style=\"flex:1 1 380px\">\n<div style=\"border-block:1px solid #bdbbb3;padding-block:15px\"><strong class=\"stat\">167 / 167</strong><span class=\"m11\" style=\"display:block;margin-top:7px;color:#585852\">tests passing on Linux CI / 0 failed</span></div>\n<p style=\"margin:16px 0 0;font-size:14px\">105 library tests cover the envelope, replay guard, policy, authorization and the strict parser. 62 adversarial tests drive a live TLS mock upstream and the proxy socket, including smuggling shapes, duplicate-key bodies, per-tool denials, replays, downgrades, stream limits, and boundary attacks (Linux CI; 104 and 60 on Windows). In a mutation sweep, 36 security checks were broken one at a time. Every one is caught by a named test except fsync durability, which is listed as unverified. In a 60 s CI smoke run, each fuzz target ran 99,000 to 5.26 million inputs without a failure.</p>\n<p class=\"note\" style=\"margin:12px 0 0\">q-sentinel protects traffic that flows through it. It does not attest the remote server beyond TLS and cannot stop an agent that bypasses the proxy.</p>\n</div></div></section>\n\n<section class=\"sec\" id=\"start\"><div class=\"w\">\n<div style=\"margin-bottom:28px\"><h2 class=\"h2\">Get started locally.</h2></div>\n<div style=\"display:flex;flex-wrap:wrap;gap:20px;justify-content:space-between;align-items:center;padding:clamp(18px,3vw,30px);border:1px solid #bdbbb3;background:#eeece6\">\n<div><h3 style=\"margin:0;font:800 clamp(22px,2.6vw,34px)/1.15 'Manrope',Arial,sans-serif;letter-spacing:-.045em\">q-sentinel v0.5.0</h3><p style=\"margin:8px 0 0;font-size:14px\">Download the Windows binary, or build from source with Rust 1.85 or newer.</p></div>\n<div style=\"display:flex;flex-wrap:wrap;gap:16px 24px;align-items:center\"><a class=\"btn\" href=\"https://github.com/nirbhontop/q-sentinel\">Get the source <span aria-hidden=\"true\">\u2197</span></a><a class=\"tl\" href=\"https://github.com/nirbhontop/q-sentinel/releases/tag/v0.5.0\">Windows binary v0.5.0</a><a class=\"tl\" href=\"https://github.com/nirbhontop/q-sentinel#architecture\">Architecture notes</a></div>\n</div>\n<h3 style=\"margin:34px 0 0;font:800 22px/1.2 'Manrope',Arial,sans-serif;letter-spacing:-.03em\">Choose a command</h3>\n<div class=\"tabs\" role=\"tablist\" aria-label=\"Command\" style=\"display:flex;flex-wrap:wrap;gap:4px;margin-top:14px;border:1px solid #bdbbb3;padding:4px;width:fit-content;max-width:100%\">\n<sc-for list=\"{{tabs}}\" as=\"tb\" hint-placeholder-count=\"4\">\n<button role=\"tab\" aria-selected=\"{{ tb.on }}\" onClick=\"{{ tb.pick }}\" style=\"padding:12px;font:400 12px/1.4 'IBM Plex Mono',monospace;background:{{tb.bg}};color:{{tb.fg}}\">{{tb.name}}</button>\n</sc-for>\n</div>\n<pre class=\"code\" style=\"margin-top:12px\">{{code}}</pre>\n</div></section>\n\n</main>\n\n<footer style=\"border-top:1px solid #bdbbb3;padding:36px clamp(20px,5vw,80px);display:flex;flex-wrap:wrap;gap:20px;justify-content:space-between;align-items:center\">\n<div><div class=\"k\">Designed &amp; built by</div><div style=\"font-weight:700;margin-top:4px\"><a href=\"https://github.com/nirbhontop\" style=\"text-decoration:underline;text-underline-offset:4px\">nirbhontop</a></div></div>\n<div class=\"k\" style=\"display:flex;flex-wrap:wrap;gap:8px 28px\"><span>\u00a9 2026 Q-SENTINEL</span><a href=\"https://github.com/nirbhontop/q-sentinel\" style=\"text-decoration:underline;text-underline-offset:4px\">Source on GitHub</a></div>\n</footer>\n</div>\n";
+  <a class="skip-link" href="#main">Skip to content</a>
 
-class Base {
-  constructor(){ this.props = {}; this.state = this.state || {}; }
-  setState(p){ Object.assign(this.state, p); draw(); }
-}
+  <header class="site-header">
+    <div class="scroll-progress" aria-hidden="true"></div>
+    <a class="brand" href="#top" aria-label="q-sentinel home">
+      <svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="7" fill="#151517"/><path d="M5.5 16h5.2l2.5-6 3.8 12 2.5-6h7" stroke="#c7c1ff" stroke-width="2.2" stroke-linecap="square"/></svg>
+      q-sentinel
+    </a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="#tamper">Console</a>
+      <a href="#tracer">Tracer</a>
+      <a href="#labs">Labs</a>
+      <a href="#quickstart">Runbook</a>
+      <a href="#paper">Paper</a>
+      <a class="nav-gh" href="https://github.com/nirbhontop/q-sentinel">GitHub ↗</a>
+    </nav>
+  </header>
 
-class Component extends Base {
-  state = { gate: 0, tab: 0, rule: 0 };
-  renderVals() {
-    const rules = [
-      { name: 'Envelope v2', tag: 'require_ml_dsa = true', title: 'Sign the whole request.',
-        body: 'Every POST carries a detached ML-DSA-65 signature over method, path, query, content type, timestamp, nonce and the SHA3-256 of the exact body. Moving a signed request to another path invalidates it.',
-        steps: ['Canonicalize fields with length prefixes', 'Sign with ML-DSA-65 (FIPS 204)', 'Verify, then persist the nonce'],
-        code: 'POST /mcp\nX-QSentinel-Version: 2\nX-QSentinel-Sig: <3309 bytes hex>\n→ forwarded\n\nsame body, POST /other\n→ 403 path_not_allowed', stat: '5 headers', statLabel: 'each must appear exactly once' },
-      { name: 'Replay', tag: 'replay_window_secs = 300', title: 'A nonce is spent once.',
-        body: 'Nonces are remembered for twice the replay window in a hard-bounded cache. Each is fsynced to a write-ahead log before the request is accepted, so a crash cannot reopen the window. A persisted clock high-water mark keeps a clock jump from making a forgotten nonce fresh again.',
-        steps: ['Check the timestamp is fresh', 'Reject duplicates', 'Fail startup closed on corrupt state'],
-        code: 'nonce 3f9c…  first use\n→ accepted\n\nnonce 3f9c…  second use\n→ rejected (replay)', stat: '100,000', statLabel: 'default max_replay_entries' },
-      { name: 'Keys', tag: 'revoked_key_sha3', title: 'Revocation always wins.',
-        body: 'The proxy fingerprints the presented public key with SHA3-256. A revoked fingerprint is refused even if it is also on the allowlist, and in secure mode a key must be listed in allowed_key_sha3 or an [[identity]] table.',
-        steps: ['Hash the public key', 'Check the revocation list', 'Check the allowlist'],
-        code: 'sha3(pubkey) = 91ab…\nrevoked_key_sha3 contains 91ab…\n→ rejected (revoked key)', stat: 'SHA3-256', statLabel: 'key fingerprint' },
-      { name: 'Paths', tag: 'allowed_paths', title: 'Only /mcp by default.',
-        body: 'Only exact paths in allowed_paths are forwarded. Absolute-form targets, duplicate framing headers and any X-Skip-Verify or X-QSentinel-Override header are rejected before verification.',
-        steps: ['Match the exact path', 'Validate framing', 'Reject override headers'],
-        code: 'POST /mcp          → verify\nPOST /admin        → 403\nX-Allow-Classical  → 403', stat: '64 KiB', statLabel: 'request header block ceiling' },
-      { name: 'Audit', tag: 'audit.jsonl', title: 'A tamper-evident record.',
-        body: 'Each rejection is a JSONL line whose SHA3-256 hash covers the previous line. The log is locked, synced before the response, and audit-check --expect-hash detects a fully recomputed rewrite.',
-        steps: ['Append and chain', 'Sync before responding', 'Verify against an external anchor'],
-        code: 'seq 41  prev=7c1e…  hash=b20d…\nseq 42  prev=b20d…  hash=e5a8…', stat: '503', statLabel: 'if an audit write fails (default)' },
-      { name: 'Authorization', tag: '[[identity]]', title: 'Default deny, per key and per tool.',
-        body: 'Each [[identity]] binds a key to method and tool lists that can only narrow the global ones. The method must be in both, and tools/call must name a tool the signer is granted. In secure mode an unlisted tool is denied.',
-        steps: ['Map the key fingerprint to an identity', 'Check the method against both lists', 'For tools/call, check the tool name'],
-        code: 'agent-1  tools/call {"name":"search"}\nallowed_tools = ["search"]\n→ forwarded\n\nagent-1  tools/call {"name":"shell"}\n→ 403 jsonrpc_tool_denied', stat: '403', statLabel: 'jsonrpc_tool_denied for an unlisted tool' },
-      { name: 'Strict parse', tag: 'src/jsonrpc.rs', title: 'One body, one meaning.',
-        body: 'Most JSON parsers keep the last of two duplicate keys and some keep the first, so a body with two method keys could be authorized as one call and run as another. Duplicate keys at any depth, unknown top-level members, batches and non-JSON content types are rejected.',
-        steps: ['Reject duplicate keys, escaped spellings included', 'Require jsonrpc "2.0" and a string method', 'Require exactly one application/json content type'],
-        code: '{"method":"admin/reset","method":"tools/list"}\n→ 403 jsonrpc_method_denied\n  reason=duplicate_key key=method\n\nContent-Type: text/plain\n→ 415 content_type_rejected', stat: '415', statLabel: 'for any content type but application/json' }
-    ];
-    const gs = [
-      { name: 'Static rejection', blurb: 'Headers, framing, path and size are judged before any crypto runs.',
-        checks: [['Override headers', 'Rejected'], ['Framing and path', 'Checked'], ['Signature', 'Not reached']],
-        title: 'Hostile shapes die cheaply.', body: 'Override headers, smuggling-style framing, absolute-form targets and disallowed paths get a 4xx and an audit line with no verification cost.', stat: '4xx', statLabel: 'before any signature work' },
-      { name: 'Cryptographic identity', blurb: 'The ML-DSA-65 signature must bind this exact request from a permitted key.',
-        checks: [['Key policy', 'Allowed'], ['Timestamp window', 'Fresh'], ['Signature and nonce', 'Verified']],
-        title: 'The signature covers the request, not just the body.', body: 'A verified signature means method, path, query, content type, time and nonce all match. The nonce is fsynced before acceptance, so a replay after a restart still fails.', stat: '46 µs', statLabel: 'ML-DSA-65 verify, CI Linux runner' },
-      { name: 'Post-quantum upstream', blurb: 'New upstream connections must negotiate X25519MLKEM768 over TLS 1.3.',
-        checks: [['TLS group', 'X25519MLKEM768'], ['Pooled connection', 'Re-checked'], ['Failed send', 'Not retried']],
-        title: 'A downgrade closes before any HTTP byte.', body: 'With allow_classical_fallback off, a connection that negotiates any other group is closed before the request is written. An ambiguous send answers 502 send_ambiguous.', stat: '0 retries', statLabel: 'execution is never repeated' }
-    ];
-    const tabs = [
-      ['keygen', 'q-sentinel keygen --out-dir ./keys\n# writes an ML-DSA-65 keypair and\n# prints its SHA3-256 fingerprint'],
-      ['proxy', 'cp policy.example.toml policy.toml\n# set key_sha3 and allowed_tools in [[identity]]\nq-sentinel proxy --policy ./policy.toml \\\n  --listen 127.0.0.1:8443 \\\n  --upstream https://your-mcp-server.example'],
-      ['sign', 'q-sentinel sign --help\n# signs a body as a v2 envelope and\n# prints the X-QSentinel-* headers'],
-      ['audit-check', 'q-sentinel audit-check --help\n# verifies the hash chain; add --expect-hash\n# to detect a fully recomputed rewrite'],
-      ['policy', 'q-sentinel policy validate --policy policy.toml\n# exits non-zero on any error\n\nq-sentinel policy explain --policy policy.toml \\\n  --method tools/call --tool search \\\n  --fingerprint aabb...']
-    ];
-    const g = this.state.gate, t = this.state.tab, r = this.state.rule;
-    const cur = gs[g];
-    return {
-      rules: rules.map((x, i) => ({ name: x.name, on: i === r, bg: i === r ? '#141414' : 'transparent', fg: i === r ? '#eeece6' : '#141414', pick: () => this.setState({ rule: i }) })),
-      rule: rules[r],
-      gates: gs.map((x, i) => ({ ...x, n: i + 1, on: i === g, line: i === g ? '#141414' : '#bdbbb3', tc: i === g ? '#141414' : '#585852', state: i === g ? 'Selected' : 'Trace path', pick: () => this.setState({ gate: i }) })),
-      gate: cur,
-      inkW: [0, 50, 100][g] + '%',
-      nodes: [0, 50, 100].map((p, i) => ({ left: p + '%', bg: i <= g ? '#141414' : '#e5e3dc' })),
-      checks: cur.checks.map((c, i) => ({ k: c[0], v: c[1], align: i === 0 ? 'left' : i === 1 ? 'center' : 'right', fw: i <= g ? 700 : 400, col: i <= g ? '#141414' : '#585852' })),
-      tabs: tabs.map((x, i) => ({ name: x[0], on: i === t, bg: i === t ? '#141414' : 'transparent', fg: i === t ? '#eeece6' : '#141414', pick: () => this.setState({ tab: i }) })),
-      code: tabs[t][1]
-    };
-  }
-}
+  <main id="main">
+    <!-- ============================== COVER ============================== -->
+    <section class="cover" id="top" aria-labelledby="cover-title">
+      <div class="cover-inner">
+        <div class="cover-copy">
+          <span class="kicker">Field report QS-05 · Rust · MCP JSON-RPC</span>
+          <h1 id="cover-title">q-sentinel</h1>
+          <div class="cover-lead">
+            <h2>Enforce policy on agent traffic.</h2>
+            <div class="cover-pitch">
+              <p>q-sentinel is a local proxy for MCP JSON-RPC. It verifies a detached ML-DSA-65 envelope over every signed request, refuses replays from a durable nonce log, narrows method and tool access per key, requires <code>X25519MLKEM768</code> on new upstream connections, and never retries an ambiguous send. Every rejection lands in an fsynced SHA3-256 hash chain.</p>
+              <div class="actions">
+                <a class="btn btn-primary" href="./paper.html">Read the paper <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 8h11M9 3l5 5-5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/></svg></a>
+                <a class="btn btn-secondary" href="#tamper">Open the console</a>
+                <a class="text-link" href="https://github.com/nirbhontop/q-sentinel">Source ↗</a>
+              </div>
+            </div>
+          </div>
+        </div>
 
-const comp = new Component();
-const app = document.getElementById('app');
-const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-let handlers = [];
-function get(ctx, path){ return path.split('.').reduce((o,k)=> o==null?o:o[k], ctx); }
-function fill(str, ctx){
-  str = str.replace(/onClick="\{\{\s*([\w.$]+)\s*\}\}"/g, (m,p)=>{ handlers.push(get(ctx,p)); return 'data-h="'+(handlers.length-1)+'"'; });
-  return str.replace(/\{\{\s*([\w.$]+)\s*\}\}/g, (m,p)=>{ const v = get(ctx,p); return v==null?'':esc(v); });
-}
-function render(tpl, ctx){
-  tpl = tpl.replace(/<sc-for list="\{\{(\w[\w.]*)\}\}" as="(\w+)"[^>]*>([\s\S]*?)<\/sc-for>/g, (m,list,as,inner)=>
-    (get(ctx,list)||[]).map(item => fill(inner, Object.assign({}, ctx, {[as]: item}))).join(''));
-  return fill(tpl, ctx);
-}
-function draw(){
-  handlers = [];
-  const y = window.scrollY;
-  const focused = document.activeElement && document.activeElement.getAttribute && document.activeElement.getAttribute('data-h');
-  app.innerHTML = render(TPL, comp.renderVals());
-  window.scrollTo(0, y);
-  if (focused != null) { const el = app.querySelector('[data-h="'+focused+'"]'); if (el) el.focus({preventScroll:true}); }
-}
-app.addEventListener('click', e => { const t = e.target.closest('[data-h]'); if (t) handlers[+t.getAttribute('data-h')](); });
-draw();
+        <div class="hero-art" aria-hidden="true">
+          <div class="envelope-float">
+            <div class="envelope-visual">
+              <div class="ev-head">
+                <strong>X-QSentinel-Version: 2</strong>
+                <span>envelope v2</span>
+              </div>
+              <div class="ev-field"><span>method</span><code>POST</code></div>
+              <div class="ev-field"><span>path</span><code>/mcp</code></div>
+              <div class="ev-field"><span>query</span><code>(empty)</code></div>
+              <div class="ev-field"><span>content-type</span><code>application/json</code></div>
+              <div class="ev-field"><span>timestamp</span><code>1700000000</code></div>
+              <div class="ev-field"><span>nonce</span><code>00112233…ccddeeff</code></div>
+              <div class="ev-field"><span>body sha3</span><code>72baf52d…4f0546</code></div>
+              <div class="ev-seal">
+                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2.5l7.5 3v5.8c0 4.6-3.1 8.3-7.5 10.2-4.4-1.9-7.5-5.6-7.5-10.2V5.5l7.5-3z" stroke="currentColor" stroke-width="1.6"/><path d="M8.3 12.1l2.6 2.6 4.8-5.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/></svg>
+                <div>
+                  <strong>ML-DSA-65 signature verified</strong>
+                  <small>3,309 B · median 62.5 µs · FIPS 204</small>
+                </div>
+              </div>
+            </div>
+            <div class="ev-float"><strong>0</strong>retries after a failed send</div>
+          </div>
+        </div>
+      </div>
 
-</script>
+      <div class="stat-strip" aria-label="Measured results at commit a141dd1">
+        <div class="stat">
+          <strong>164 / 164</strong>
+          <span>tests passing</span>
+          <small>104 library + 60 live-socket · 1 timing test ignored</small>
+        </div>
+        <div class="stat">
+          <strong>62.5 µs</strong>
+          <span>median ML-DSA-65 verify</span>
+          <small>5 release runs × 200 operations · Windows 11</small>
+        </div>
+        <div class="stat">
+          <strong>1,301,083</strong>
+          <span>fuzz inputs · 0 crashes</span>
+          <small>4 targets × 60 s · envelope, JSON-RPC, audit, replay</small>
+        </div>
+        <div class="stat">
+          <strong>0</strong>
+          <span>unsafe code</span>
+          <small>#![forbid(unsafe_code)] · 10,983 lines of Rust</small>
+        </div>
+      </div>
+
+      <div class="cover-foot">
+        <span>Measured 26 December 2026 · Windows 11 x86_64 · commit a141dd1 · three Unix/Linux-only tests not compiled here.</span>
+        <a class="scroll-cue" href="#tamper">Start with the console <span aria-hidden="true">↓</span></a>
+      </div>
+    </section>
+
+    <!-- ============================== TAMPER CONSOLE ============================== -->
+    <section class="band dark" id="tamper" aria-labelledby="tamper-title">
+      <div class="wrap">
+        <div class="section-head" data-reveal>
+          <span class="kicker">01 · Inspection console</span>
+          <h2 id="tamper-title">Change the request after signing.</h2>
+          <p>The signature stays fixed while method, path, query, content type, body or nonce changes. Each tamper lands on the first gate in the v0.5.0 handler order that refuses it.</p>
+        </div>
+
+        <div class="tamper-grid">
+          <div class="tamper-copy" data-reveal>
+            <p>Envelope v2 signs seven bound fields: method, path, query, content type, timestamp, nonce and the SHA3-256 digest of the exact body. The signature header (<code>X-QSentinel-Sig</code>, 3,309 bytes) is never regenerated here, so changing a signed field either breaks verification or trips an earlier gate.</p>
+            <p>Canonical framing and SHA3-256 run in your browser from the same rules as <code>src/crypto/envelope.rs</code>. ML-DSA-65 verification runs in Rust; this console mirrors the handler order and the status and event names in <code>SKILL.md</code>.</p>
+
+            <div class="control-block">
+              <span class="control-label" id="tamper-control-label">Change the request after signing</span>
+              <div class="control-row" role="group" aria-labelledby="tamper-control-label">
+                <button type="button" data-tamper="none" aria-pressed="true">Untouched</button>
+                <button type="button" data-tamper="method" aria-pressed="false">Method</button>
+                <button type="button" data-tamper="path" aria-pressed="false">Path</button>
+                <button type="button" data-tamper="query" aria-pressed="false">Query</button>
+                <button type="button" data-tamper="ct" aria-pressed="false">Content type</button>
+                <button type="button" data-tamper="body" aria-pressed="false">Body</button>
+                <button type="button" data-tamper="nonce" aria-pressed="false">Replay nonce</button>
+              </div>
+            </div>
+
+            <p class="demo-note">PUT is refused before any cryptography (gate 01). An unlisted path stops at gate 05. Changing the query, content type or body leaves the route allowed and breaks the canonical message at gate 11. Reusing a nonce is caught at gate 12, after the signature verifies.</p>
+          </div>
+
+          <div class="request-card" data-reveal style="--reveal-delay:120ms">
+            <div class="req-top">
+              <span>Signed request · <strong id="tamper-top-method">POST /mcp</strong></span>
+              <span class="pill ok" id="tamper-badge">200 · forwarded</span>
+            </div>
+            <div class="field-row" data-tamper-field="method"><span class="fname">method</span><span class="fval">POST</span></div>
+            <div class="field-row" data-tamper-field="path"><span class="fname">path</span><span class="fval">/mcp</span></div>
+            <div class="field-row" data-tamper-field="query"><span class="fname">query</span><span class="fval">(empty)</span></div>
+            <div class="field-row" data-tamper-field="content-type"><span class="fname">content-type</span><span class="fval">application/json</span></div>
+            <div class="field-row" data-tamper-field="timestamp"><span class="fname">timestamp</span><span class="fval">1700000000</span></div>
+            <div class="field-row" data-tamper-field="nonce"><span class="fname">nonce</span><span class="fval">00112233445566778899aabbccddeeff</span></div>
+            <div class="field-row" data-tamper-field="body digest"><span class="fname">body digest</span><span class="fval">72baf52d7ce57bd42d3f464fbde9f8b8d8c62038ea2041bed51ee1957a4f0546</span></div>
+            <div class="sig-row">
+              <span>X-QSentinel-Sig <strong>3,309 B</strong></span>
+              <span id="tamper-sig-state">verifies over the current canonical message</span>
+              <span id="tamper-message-state">canonical message unchanged</span>
+            </div>
+            <div class="tamper-verdict" id="tamper-verdict-box">
+              <div class="verdict-line">
+                <span id="tamper-verdict-status" class="verdict-status status-ok">The request is forwarded.</span>
+              </div>
+              <div id="tamper-verdict-detail" class="verdict-detail"><code>200 OK</code> — Signature verifies; nonce is persisted; policy permits tools/call for ping.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== PIPELINE TRACER ============================== -->
+    <section class="band tint" id="tracer" aria-labelledby="tracer-title">
+      <div class="wrap">
+        <div class="section-head" data-reveal>
+          <span class="kicker">02 · Verification order</span>
+          <h2 id="tracer-title">Where does a hostile request stop?</h2>
+          <p>Sixteen ordered gates run before the upstream is used. Pick a request to see the first failure, its exact status and audit event, and whether the refusal is written to the audit chain.</p>
+        </div>
+
+        <div class="tracer-grid">
+          <div data-reveal>
+            <span class="control-label">Choose a request</span>
+            <div class="scenario-grid" id="scenario-grid" role="group" aria-label="Choose a request scenario">
+              <noscript><p>Enable JavaScript to trace requests interactively. The paper's verification-order table lists every gate and failure.</p></noscript>
+            </div>
+            <p class="scenario-note" id="scenario-note">All sixteen gates pass. Success is not audited; rejections and stream aborts are.</p>
+          </div>
+
+          <div class="pipeline-panel" aria-live="polite" data-reveal style="--reveal-delay:120ms">
+            <div class="pipeline-head">
+              <strong>Gate sequence</strong>
+              <span class="pill ok" id="pipeline-pill">200 OK</span>
+            </div>
+            <ol class="steps" id="pipeline-steps"></ol>
+            <div class="verdict-box ok" id="pipeline-verdict">
+              <div class="vb-top"><span class="vb-status" id="pipeline-title">The request is forwarded.</span></div>
+              <div class="vb-detail" id="pipeline-detail"><code>forwarded</code> · signature verified · nonce persisted · upstream permitted</div>
+              <div class="vb-detail" id="pipeline-audit">not audited: forwarded requests are not logged; metrics count outcome=ok</div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== LABS ============================== -->
+    <section class="band" id="labs" aria-labelledby="labs-title">
+      <div class="wrap">
+        <div class="section-head" data-reveal>
+          <span class="kicker">03 · Interactive instruments</span>
+          <h2 id="labs-title">Check the arithmetic yourself.</h2>
+          <p>Three labs mirror the Rust rules in your browser: envelope v2 framing, replay freshness across a clock jump, and the seven-entry SHA3-256 audit chain written by the release binary during the smoke run.</p>
+        </div>
+        <div class="labs-stack">
+<figure class="lab-figure" id="envelope-explorer" data-reveal>
+              <div class="lab" id="envelope-lab">
+                <div class="lab-head">
+                  <strong>Lab 01 · Envelope v2 explorer</strong>
+                  <span class="pill ok" id="env-status">valid canonical message</span>
+                </div>
+                <div class="lab-body">
+                  <div class="preset-row" role="group" aria-label="Preset envelope examples">
+                    <button type="button" data-env-preset="docs">Worked example</button>
+                    <button type="button" data-env-preset="retarget">Query change</button>
+                    <button type="button" data-env-preset="uppercase">Uppercase nonce</button>
+                    <button type="button" data-env-preset="badts">Leading-zero timestamp</button>
+                    <button type="button" data-env-preset="badpath">Path containing query</button>
+                  </div>
+                  <div class="lab-grid">
+                    <div>
+                      <div class="field-grid">
+                        <div class="field">
+                          <label for="env-method">method</label>
+                          <input id="env-method" type="text" value="POST" spellcheck="false" autocomplete="off">
+                          <span class="field-error" id="env-error-method"></span>
+                        </div>
+                        <div class="field">
+                          <label for="env-path">path</label>
+                          <input id="env-path" type="text" value="/mcp" spellcheck="false" autocomplete="off">
+                          <span class="field-error" id="env-error-path"></span>
+                        </div>
+                        <div class="field">
+                          <label for="env-query">query (no leading ?)</label>
+                          <input id="env-query" type="text" value="" spellcheck="false" autocomplete="off">
+                          <span class="field-error" id="env-error-query"></span>
+                        </div>
+                        <div class="field">
+                          <label for="env-ct">content-type</label>
+                          <input id="env-ct" type="text" value="application/json" spellcheck="false" autocomplete="off">
+                          <span class="field-error" id="env-error-ct"></span>
+                        </div>
+                        <div class="field">
+                          <label for="env-timestamp">timestamp (u64 seconds)</label>
+                          <input id="env-timestamp" type="text" value="1700000000" spellcheck="false" autocomplete="off">
+                          <span class="field-error" id="env-error-timestamp"></span>
+                        </div>
+                        <div class="field">
+                          <label for="env-nonce">nonce (32 hex chars)</label>
+                          <input id="env-nonce" type="text" value="00112233445566778899aabbccddeeff" spellcheck="false" autocomplete="off">
+                          <span class="field-error" id="env-error-nonce"></span>
+                        </div>
+                        <div class="field full">
+                          <label for="env-body">body (exact UTF-8 bytes)</label>
+                          <textarea id="env-body" spellcheck="false">{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ping","arguments":{}}}</textarea>
+                        </div>
+                      </div>
+                    </div>
+                    <div>
+                      <div class="env-output">
+                        <div class="out-row"><span>method bytes</span><code id="env-len-method">4 B</code></div>
+                        <div class="out-row"><span>path bytes</span><code id="env-len-path">4 B</code></div>
+                        <div class="out-row"><span>query bytes</span><code id="env-len-query">0 B</code></div>
+                        <div class="out-row"><span>content-type bytes</span><code id="env-len-ct">16 B</code></div>
+                        <div class="out-row"><span>timestamp bytes</span><code id="env-len-timestamp">10 B</code></div>
+                        <div class="out-row"><span>nonce bytes</span><code id="env-len-nonce">32 B</code></div>
+                        <div class="out-row"><span>body digest bytes</span><code id="env-len-digest">32 B</code></div>
+                        <div class="out-row"><span>body SHA3-256</span><code id="env-digest">72baf52d7ce57bd42d3f464fbde9f8b8d8c62038ea2041bed51ee1957a4f0546</code></div>
+                        <div class="out-row"><span>canonical timestamp</span><code id="env-ts-out">1700000000</code></div>
+                        <div class="out-row"><span>canonical nonce</span><code id="env-nonce-out">00112233445566778899aabbccddeeff</code></div>
+                        <div class="out-row total"><span>canonical message</span><code id="env-total">149 bytes = 23 domain + 28 length prefixes + 98 field bytes</code></div>
+                        <div class="out-row"><span id="env-nonce-note"></span></div>
+                      </div>
+                      <div class="hex-view" id="env-hex" aria-live="polite"><span class="hx-domain">712d73656e74696e656c2d656e76656c6f70652d76320a</span>  <span class="hx-len">← 23-byte domain "q-sentinel-envelope-v2\n"</span>
+<span class="hx-len">00000004</span> 504f5354  ← method (4 B)
+<span class="hx-len">00000004</span> 2f6d6370  ← path (4 B)
+<span class="hx-len">00000000</span>   ← query (0 B)
+<span class="hx-len">00000010</span> 6170706c69636174696f6e2f6a736f6e  ← content-type (16 B)
+<span class="hx-len">0000000a</span> 31373030303030303030  ← timestamp (10 B)
+<span class="hx-len">00000020</span> 3030313132323333343435353636373738383939616162626363646465656666  ← nonce (32 B)
+<span class="hx-len">00000020</span> <span class="hx-digest">72baf52d7ce57bd42d3f464fbde9f8b8d8c62038ea2041bed51ee1957a4f0546</span>  ← body_digest (32 B)</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <figcaption><strong>Lab 01.</strong> Live envelope explorer. Field validation, canonical framing, and SHA3-256 run in JavaScript in the browser; they mirror <code>envelope_message</code> in <code>src/crypto/envelope.rs</code>. ML-DSA-65 signing and verification are not performed in JavaScript; the Rust proxy performs them. Uppercase nonce hex is accepted and canonicalized by the message builder, but the wire header must already be lowercase, so the HTTP verifier rejects an uppercase nonce before this point.</figcaption>
+            </figure>
+<figure class="lab-figure" id="replay-explorer" data-reveal>
+              <div class="lab" id="replay-lab">
+                <div class="lab-head">
+                  <strong>Lab 02 · Replay freshness timeline</strong>
+                  <span class="pill ok" id="replay-pill">fresh</span>
+                </div>
+                <div class="lab-body">
+                  <div class="replay-layout">
+                    <div class="replay-controls">
+                      <div class="range-field">
+                        <div class="range-head"><label for="replay-window">Window W</label><output id="replay-window-label" for="replay-window">±300 s</output></div>
+                        <input type="range" id="replay-window" min="60" max="900" step="30" value="300">
+                      </div>
+                      <div class="range-field">
+                        <div class="range-head"><label for="replay-offset">Timestamp offset</label><output id="replay-offset-label" for="replay-offset">+0 s</output></div>
+                        <input type="range" id="replay-offset" min="-900" max="900" step="60" value="0">
+                      </div>
+                      <div class="jump-row" role="group" aria-label="Clock scenario">
+                        <button type="button" data-jump="normal" aria-pressed="true">Clock normal</button>
+                        <button type="button" data-jump="jump" aria-pressed="false">Jump +3,600 s, then correct</button>
+                      </div>
+                      <div class="replay-readout">
+                        <div class="replay-kv"><span>now (synthetic)</span><strong id="replay-now">1,700,000,000</strong></div>
+                        <div class="replay-kv"><span>signed timestamp</span><strong id="replay-ts">1,700,000,000 (+0 s)</strong></div>
+                        <div class="replay-kv"><span>replay high-water</span><strong id="replay-hwm">1,700,000,000 (current clock)</strong></div>
+                        <div class="replay-kv"><span>nonce retained until</span><strong id="replay-expiry">1,700,000,601 = now + 2·300 + 1</strong></div>
+                      </div>
+                    </div>
+                    <div class="replay-side">
+                      <div class="timeline" aria-hidden="true">
+                        <div class="timeline-track">
+                          <div class="timeline-fresh" id="replay-bar-fresh"></div>
+                          <div class="timeline-retain" id="replay-bar-retain"></div>
+                          <div class="timeline-mark now" id="replay-mark-now"></div>
+                          <div class="timeline-mark ts" id="replay-mark-ts"></div>
+                          <div class="timeline-mark hw" id="replay-mark-hw" hidden></div>
+                        </div>
+                        <div class="timeline-labels"><span>now − 2W</span><span>now</span><span>now + 2W + 1</span></div>
+                        <div class="legend">
+                          <span><i class="sw-fresh"></i>fresh band now ± W</span>
+                          <span><i class="sw-retain"></i>retention to now + 2W + 1</span>
+                          <span><i class="sw-now"></i>now</span>
+                          <span><i class="sw-ts"></i>signed timestamp</span>
+                          <span><i class="sw-hw"></i>high-water</span>
+                        </div>
+                      </div>
+                      <div class="replay-formula" id="replay-formula"></div>
+                      <p class="replay-detail" id="replay-detail"></p>
+                      <div class="replay-verdict" id="replay-verdict"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <figcaption><strong>Lab 02.</strong> Freshness arithmetic from <code>ReplayGuard::timestamp_is_fresh</code>, modelled in the browser with a fixed synthetic clock (<code>now = 1,700,000,000</code> s) and no state file. Drag the offset to move the signed timestamp; toggle the clock scenario to model a +3,600 s forward jump followed by correction, which raises the high-water mark and causes timestamps more than one window behind it to be rejected. The lab reproduces the freshness decision and the <code>clock_behind_secs</code> report, not the WAL's fsync path.</figcaption>
+            </figure>
+<figure class="lab-figure" id="audit-explorer" data-reveal>
+              <div class="lab" id="audit-lab">
+                <div class="lab-head">
+                  <strong>Lab 03 · Audit-chain lab</strong>
+                  <span class="pill soft">7 real entries · from the smoke run</span>
+                </div>
+                <div class="lab-body">
+                  <div class="control-row no-print" role="group" aria-label="Tamper with the audit chain">
+                    <button type="button" id="audit-edit">Edit line 2 detail</button>
+                    <button type="button" id="audit-delete">Delete line 2</button>
+                    <button type="button" id="audit-rewrite">Recompute every hash</button>
+                    <button type="button" id="audit-restore">Restore original</button>
+                  </div>
+                  <div class="audit-lines" id="audit-lines" aria-live="polite"></div>
+                  <div class="audit-status ok" id="audit-status" aria-live="polite"></div>
+                  <div class="anchor-box">
+                    <strong>External anchor</strong> · terminal hash recorded outside the log:
+                    <code id="audit-anchor-value">fa004b596f47451828d6997a83171d7ed80b96f5ed89f29dfa3fb806d5207ce8</code><br>
+                    <span id="audit-anchor-note">checking…</span>
+                  </div>
+                  <script type="application/json" id="audit-sample">[{"seq":1,"ts_unix":1798262886,"event":"method_not_allowed","detail":"method=GET","prev_hash":"0000000000000000000000000000000000000000000000000000000000000000","hash":"45f1e2a45edd5a1296f5b623823adc1b45c5112571ee08a0af820eed487b2e7a"},{"seq":2,"ts_unix":1798262886,"event":"policy_override_attempt","detail":"header=x-skip-verify","prev_hash":"45f1e2a45edd5a1296f5b623823adc1b45c5112571ee08a0af820eed487b2e7a","hash":"a5e4aafe09d9f7605496c920b0350b205953ea919297cf0bc06034741cd5646c"},{"seq":3,"ts_unix":1798262886,"event":"path_not_allowed","detail":"path=/admin","prev_hash":"a5e4aafe09d9f7605496c920b0350b205953ea919297cf0bc06034741cd5646c","hash":"0467efda0816d286689b3e74f2a6b3f37511eea6007b4e8b6070f0c6229b22f2"},{"seq":4,"ts_unix":1798262886,"event":"envelope_headers_missing","detail":"header=x-qsentinel-version","prev_hash":"0467efda0816d286689b3e74f2a6b3f37511eea6007b4e8b6070f0c6229b22f2","hash":"c55024dbee9128cd4cfe6fd85108b1bc7ed27279921c0080053d874ff0358565"},{"seq":5,"ts_unix":1798262888,"event":"upstream_error","detail":"connect_failed","prev_hash":"c55024dbee9128cd4cfe6fd85108b1bc7ed27279921c0080053d874ff0358565","hash":"efa7b81ddba66d76bd6340f0e8799fde85b978482f8e4738d9eefaf4886cff56"},{"seq":6,"ts_unix":1798262888,"event":"nonce_replay","detail":"duplicate_nonce","prev_hash":"efa7b81ddba66d76bd6340f0e8799fde85b978482f8e4738d9eefaf4886cff56","hash":"5c7f643cc9d006a0b363076aafb760f4a1fab1d5a1f9ab6d787dedc661f5639f"},{"seq":7,"ts_unix":1798262888,"event":"jsonrpc_tool_denied","detail":"tool=shell identity=agent-1","prev_hash":"5c7f643cc9d006a0b363076aafb760f4a1fab1d5a1f9ab6d787dedc661f5639f","hash":"fa004b596f47451828d6997a83171d7ed80b96f5ed89f29dfa3fb806d5207ce8"}]</script>
+                </div>
+              </div>
+              <figcaption><strong>Lab 03.</strong> Audit-chain lab. The seven entries were written by <code>q-sentinel.exe</code> v0.5.0 during the smoke run documented in Table 11; their terminal hash <code>fa004b59…d5207ce8</code> is the anchor printed by <code>audit-check</code> and matches <code>--expect-hash</code>. Edit or delete line 2 to break the chain at the first affected entry; recomputing every hash makes the file internally consistent again, but the status then reports that the terminal hash no longer matches the external anchor. The implementation mirrors <code>src/audit.rs</code> (SHA3-256 over little-endian sequence and timestamp, event, <code>0x1f</code>, detail).</figcaption>
+            </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== RUNBOOK ============================== -->
+    <section class="band tint" id="quickstart" aria-labelledby="quickstart-title">
+      <div class="wrap">
+        <div class="section-head" data-reveal>
+          <span class="kicker">04 · Runbook</span>
+          <h2 id="quickstart-title">Reproduce the report.</h2>
+          <p>Build the release binary, generate a key, validate a policy, sign a request and verify an audit chain. Rust 1.85 or newer.</p>
+        </div>
+
+        <div class="start-grid">
+          <div class="start-copy" data-reveal>
+            <p>q-sentinel sits between an MCP client and one upstream MCP server. It protects only traffic routed through it: a client that talks to the upstream directly is outside enforcement.</p>
+            <p>Secure mode is the default. An omitted <code>deployment_mode</code> refuses to start without signatures, a trusted key, persistent replay state, post-quantum TLS, and fail-closed audit.</p>
+            <div class="start-links">
+              <a class="btn btn-primary" href="https://github.com/nirbhontop/q-sentinel/releases/tag/v0.5.0">Release v0.5.0 <span aria-hidden="true">↗</span></a>
+              <a class="text-link" href="https://github.com/nirbhontop/q-sentinel">Source ↗</a>
+              <a class="text-link" href="https://github.com/nirbhontop/q-sentinel/blob/main/docs/THREAT-MODEL.md">Threat model ↗</a>
+            </div>
+          </div>
+
+          <div data-tabs data-reveal style="--reveal-delay:120ms">
+            <div class="tabs" role="tablist" aria-label="CLI step">
+              <button type="button" role="tab" id="tab-keygen" aria-controls="panel-keygen" aria-selected="true">keygen</button>
+              <button type="button" role="tab" id="tab-policy" aria-controls="panel-policy" aria-selected="false">policy</button>
+              <button type="button" role="tab" id="tab-sign" aria-controls="panel-sign" aria-selected="false">sign</button>
+              <button type="button" role="tab" id="tab-proxy" aria-controls="panel-proxy" aria-selected="false">proxy</button>
+              <button type="button" role="tab" id="tab-audit" aria-controls="panel-audit" aria-selected="false">audit-check</button>
+            </div>
+
+            <div class="tab-panel" role="tabpanel" id="panel-keygen" aria-labelledby="tab-keygen">
+              <pre class="code-block" id="cmd-keygen"><code>cargo build --release
+./target/release/q-sentinel keygen --out-dir ./keys
+# writes agent.priv (0600 on Unix) and agent.pub
+# prints the SHA3-256 fingerprint of the verifying key</code></pre>
+              <button type="button" class="copy-btn" data-copy-target="cmd-keygen">Copy</button>
+            </div>
+            <div class="tab-panel" role="tabpanel" id="panel-policy" aria-labelledby="tab-policy" hidden>
+              <pre class="code-block" id="cmd-policy"><code>cp policy.example.toml policy.toml
+# replace the 64-zero placeholder key_sha3 with the printed fingerprint
+q-sentinel policy validate --policy policy.toml
+q-sentinel policy explain --policy policy.toml \
+  --fingerprint &lt;fingerprint&gt; --method tools/call --tool search</code></pre>
+              <button type="button" class="copy-btn" data-copy-target="cmd-policy">Copy</button>
+            </div>
+            <div class="tab-panel" role="tabpanel" id="panel-sign" aria-labelledby="tab-sign" hidden>
+              <pre class="code-block" id="cmd-sign"><code>q-sentinel sign --privkey keys/agent.priv \
+  --file request.json --method POST --path /mcp \
+  --query "" --content-type application/json
+# prints five X-QSentinel-* headers; send them unchanged
+# with the exact method, path, query, content-type and body signed</code></pre>
+              <button type="button" class="copy-btn" data-copy-target="cmd-sign">Copy</button>
+            </div>
+            <div class="tab-panel" role="tabpanel" id="panel-proxy" aria-labelledby="tab-proxy" hidden>
+              <pre class="code-block" id="cmd-proxy"><code>q-sentinel proxy --policy policy.toml \
+  --listen 127.0.0.1:8443 \
+  --upstream https://mcp.example.com \
+  --audit-log audit.jsonl</code></pre>
+              <button type="button" class="copy-btn" data-copy-target="cmd-proxy">Copy</button>
+            </div>
+            <div class="tab-panel" role="tabpanel" id="panel-audit" aria-labelledby="tab-audit" hidden>
+              <pre class="code-block" id="cmd-audit"><code>q-sentinel audit-check --log audit.jsonl
+# store the terminal hash outside the log, then re-check:
+q-sentinel audit-check --log audit.jsonl \
+  --expect-hash &lt;terminal-sha3-from-an-external-anchor&gt;</code></pre>
+              <button type="button" class="copy-btn" data-copy-target="cmd-audit">Copy</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="release-box" data-reveal>
+          <div>
+            <strong>q-sentinel v0.5.0</strong>
+            <span>Rust 1.85+ · MIT license · envelope v2 · Windows binary and source on GitHub</span>
+          </div>
+          <div class="actions">
+            <a class="btn btn-secondary" href="https://github.com/nirbhontop/q-sentinel/releases/tag/v0.5.0">Download release ↗</a>
+            <a class="btn btn-secondary" href="https://github.com/nirbhontop/q-sentinel">Repository ↗</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============================== PAPER CTA ============================== -->
+    <section class="band paper-cta" id="paper" aria-labelledby="paper-cta-title">
+      <div class="wrap">
+        <div class="paper-cta-inner">
+          <div class="paper-cta-copy" data-reveal>
+            <span class="kicker">05 · Field report QS-05</span>
+            <h2 id="paper-cta-title">The field report lives on its own page.</h2>
+            <p>Fail-closed enforcement for signed MCP JSON-RPC traffic with q-sentinel: envelope v2, strict JSON-RPC parsing, durable replay protection and an audited gate for agent tool calls. The paper ships as a dedicated reading view and as a PDF — it is not inlined on this page.</p>
+            <div class="actions">
+              <a class="btn btn-primary" href="./paper.html">Read the paper <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2 8h11M9 3l5 5-5 5" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/></svg></a>
+              <a class="btn btn-secondary" href="./q-sentinel-paper.pdf" target="_blank" rel="noopener">Open the PDF <span aria-hidden="true">↗</span></a>
+              <a class="text-link" href="https://github.com/nirbhontop/q-sentinel/blob/main/docs/ENVELOPE-V2.md">Envelope v2 spec ↗</a>
+            </div>
+            <p class="paper-cta-meta">Nirbhaya Shiwakoti · 26 December 2026 · v0.5.0, commit a141dd1 · 14 tables, 5 figures, 14 references. Every number comes from the dated Windows 11 verification run; the unverified residuals are listed in §9 of the paper.</p>
+          </div>
+
+          <div class="paper-preview" data-reveal style="--reveal-delay:120ms" aria-hidden="true">
+            <span class="pp-kicker">QS-05 · Preprint · 26 Dec 2026</span>
+            <h3>Fail-closed enforcement for signed MCP JSON-RPC traffic with q-sentinel</h3>
+            <p class="pp-byline">Nirbhaya Shiwakoti · q-sentinel project · Nepal</p>
+            <div class="pp-chips">
+              <span><b>164 / 164</b> tests</span>
+              <span><b>62.5 µs</b> verify</span>
+              <span><b>1,301,083</b> fuzz inputs</span>
+              <span><b>42</b> fixed · <b>9</b> partial · <b>8</b> open</span>
+            </div>
+            <div class="pp-lines"><i></i><i></i><i></i><i></i></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div>
+        <a class="footer-brand" href="#top">
+          <svg viewBox="0 0 32 32" fill="none" aria-hidden="true"><rect x="1" y="1" width="30" height="30" rx="7" fill="#c7c1ff"/><path d="M5.5 16h5.2l2.5-6 3.8 12 2.5-6h7" stroke="#151517" stroke-width="2.2" stroke-linecap="square"/></svg>
+          q-sentinel
+        </a>
+        <p class="footer-blurb">Fail-closed local enforcement for MCP JSON-RPC. Field report QS-05, v0.5.0, 26 December 2026.</p>
+      </div>
+      <div class="footer-cols">
+        <div class="footer-col">
+          <strong>Report</strong>
+          <a href="./paper.html">Read the paper</a>
+          <a href="./q-sentinel-paper.pdf" target="_blank" rel="noopener">Open the PDF</a>
+          <a href="./paper.html#evaluation">Verification results</a>
+          <a href="./paper.html#appendix">Reproducibility</a>
+        </div>
+        <div class="footer-col">
+          <strong>Project</strong>
+          <a href="https://github.com/nirbhontop/q-sentinel">GitHub repository ↗</a>
+          <a href="https://github.com/nirbhontop/q-sentinel/releases/tag/v0.5.0">Release v0.5.0 ↗</a>
+          <a href="https://github.com/nirbhontop/q-sentinel/blob/main/docs/ENVELOPE-V2.md">Envelope v2 spec ↗</a>
+          <a href="https://github.com/nirbhontop/q-sentinel/blob/main/docs/SECURITY-FINDINGS.md">Security ledger ↗</a>
+        </div>
+        <div class="footer-col">
+          <strong>On this page</strong>
+          <a href="#tamper">Inspection console</a>
+          <a href="#tracer">Pipeline tracer</a>
+          <a href="#envelope-explorer">Envelope explorer</a>
+          <a href="#replay-explorer">Replay timeline</a>
+          <a href="#audit-explorer">Audit-chain lab</a>
+        </div>
+      </div>
+    </div>
+    <div class="footer-bottom">
+      <span>© 2026 q-sentinel · MIT license · Designed &amp; built by <a href="https://github.com/nirbhontop">nirbhontop</a></span>
+      <span>Measured 26 December 2026 · commit a141dd1 · Windows 11 x86_64</span>
+    </div>
+  </footer>
 </body>
 </html>
