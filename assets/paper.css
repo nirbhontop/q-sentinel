@@ -874,16 +874,30 @@ body.paper-body {
 @media print {
   @page {
     size: A4;
-    margin: 16mm 15mm 16mm 15mm;
+    margin: 15mm 15mm 17mm 15mm;
   }
 
   html,
   body.paper-body {
     background: #fff !important;
     color: #111 !important;
-    font-size: 10pt;
+    font-size: 9.6pt;
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
+  }
+
+  /* Chrome lays out print at a tablet-sized viewport (~793 CSS px), which
+     trips the screen breakpoints above. Restore the desktop grids here. */
+  .paper-byline {
+    grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr) !important;
+  }
+
+  .perf-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+
+  .stat-cards {
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
   }
 
   .skip-link,
@@ -898,7 +912,7 @@ body.paper-body {
   .paper {
     padding: 0 !important;
     background: #fff !important;
-    --type-size: 10.2pt;
+    --type-size: 9.6pt;
   }
 
   .article-grid {
@@ -910,62 +924,153 @@ body.paper-body {
     padding-top: 0 !important;
   }
 
-  .paper h2#paper-title {
-    font-size: 22pt;
-    max-width: none;
-  }
+  /* Title block */
 
-  .paper-subtitle {
-    font-size: 11pt;
+  .paper-head {
+    padding-bottom: 12pt;
   }
 
   .paper-meta-row {
-    margin-bottom: 12pt;
+    margin-bottom: 9pt;
+    font-size: 8pt;
+  }
+
+  .paper h2#paper-title {
+    max-width: none;
+    font-size: 21pt;
+    line-height: 1.06;
+    letter-spacing: -0.04em;
+  }
+
+  .paper-subtitle {
+    max-width: 68ch;
+    margin-top: 6pt;
+    font-size: 10.5pt;
+    line-height: 1.35;
   }
 
   .paper-byline {
-    margin-top: 14pt;
-    padding: 10pt 0;
+    gap: 10pt 28pt;
+    margin-top: 11pt;
+    padding: 8pt 0 9pt;
   }
 
+  .paper address {
+    font-size: 9pt;
+    line-height: 1.45;
+  }
+
+  .paper-specs {
+    gap: 1px;
+    font-size: 7.8pt;
+    line-height: 1.42;
+  }
+
+  .paper-specs div {
+    grid-template-columns: 54px minmax(0, 1fr);
+    gap: 8px;
+  }
+
+  .paper-specs dt {
+    font-size: 7.2pt;
+  }
+
+  /* Sections and running text */
+
   .manuscript section {
-    margin-top: 15pt;
+    margin-top: 11pt;
   }
 
   .manuscript h3 {
-    margin-top: 16pt;
-    margin-bottom: 10pt;
-    font-size: 15pt;
+    gap: 8px;
+    margin-top: 12pt;
+    margin-bottom: 7pt;
+    padding-bottom: 5pt;
+    border-bottom-width: 1.5px;
+    font-size: 14pt;
+    line-height: 1.15;
+  }
+
+  .manuscript h3 .sec-num {
+    padding: 3px 5px;
+    border-radius: 4px;
+    font-size: 8pt;
   }
 
   .manuscript h4 {
-    font-size: 11.5pt;
+    margin: 1.1em 0 0.35em;
+    padding-left: 8px;
+    border-left-width: 2.5px;
+    font-size: 10.5pt;
+    line-height: 1.25;
   }
 
   .manuscript :is(section > p, section > ul > li, section > ol > li, .prose p, .prose li) {
-    font-size: 10.2pt;
-    line-height: 1.46;
+    margin: 0.52em 0;
+    font-size: 9.6pt;
+    line-height: 1.42;
+    orphans: 2;
+    widows: 2;
   }
 
-  .abstract p,
+  .manuscript section > ul,
+  .manuscript section > ol {
+    margin: 0.5em 0;
+    padding-left: 1.25em;
+  }
+
+  .manuscript li {
+    padding-left: 2px;
+  }
+
+  .manuscript code,
+  .manuscript kbd {
+    padding: 0.05em 0.26em;
+    font-size: 0.82em;
+    overflow-wrap: break-word;
+  }
+
+  .abstract {
+    padding: 11pt 13pt;
+    border-radius: 0 0 6px 6px;
+  }
+
+  .abstract p {
+    font-size: 9.4pt;
+    line-height: 1.44;
+  }
+
+  .abstract p + p {
+    margin-top: 0.55em;
+  }
+
+  .callout {
+    margin: 10pt 0;
+    padding: 9pt 11pt;
+    border-radius: 0 6px 6px 0;
+  }
+
   .callout p {
-    font-size: 9.7pt;
-    line-height: 1.47;
+    font-size: 9.4pt;
+    line-height: 1.44;
   }
 
-  .manuscript figure,
-  .stat-cards,
-  .stat-card,
-  .perf-grid,
-  .perf-card,
-  .callout,
-  .equation,
-  .table-wrap {
-    break-inside: avoid;
+  .callout p + p {
+    margin-top: 0.45em;
   }
 
-  .manuscript tr {
-    break-inside: avoid;
+  .equation {
+    gap: 2px 8px;
+    margin: 10pt 0;
+    padding: 8pt 10pt;
+  }
+
+  .equation code {
+    font-size: 8.7pt;
+  }
+
+  .equation small {
+    font-size: 8pt;
   }
 
   .manuscript h3,
@@ -975,28 +1080,459 @@ body.paper-body {
     break-after: avoid;
   }
 
-  .manuscript a {
-    color: #111 !important;
-    text-decoration: none !important;
+  .manuscript figure,
+  .stat-cards,
+  .stat-card,
+  .perf-grid,
+  .perf-card,
+  .callout,
+  .equation,
+  .arch-figure,
+  .manuscript .code-block {
+    break-inside: avoid;
+  }
+
+  .manuscript pre code {
+    overflow-wrap: normal;
+  }
+
+  /* Tables: compact, readable columns; long tables may flow across pages
+     with their header row repeated and their caption kept with the last rows. */
+
+  .manuscript figure.study-table {
+    margin: 10pt 0;
+    break-inside: avoid;
+  }
+
+  .manuscript .table-wrap {
+    overflow: visible !important;
+    border-radius: 6px;
+    background: #fff !important;
+  }
+
+  .manuscript figure.study-table:is(
+    :has(table[aria-label="Adversaries and controls"]),
+    :has(table[aria-label="Envelope field canonicalization"]),
+    :has(table[aria-label="Sixteen verification gates"]),
+    :has(table[aria-label="Strict JSON-RPC parse rejection reasons"]),
+    :has(table[aria-label="Principal dependencies"]),
+    :has(table[aria-label="Verification steps and results"]),
+    :has(table[aria-label="Coverage-guided fuzzing results"]),
+    :has(table[aria-label="Live-socket adversarial harness modules"]),
+    :has(table[aria-label="End-to-end smoke run requests and audit chain"]),
+    :has(table[aria-label="Open findings"])
+  ),
+  .manuscript figure.study-table:is(
+    :has(table[aria-label="Adversaries and controls"]),
+    :has(table[aria-label="Envelope field canonicalization"]),
+    :has(table[aria-label="Sixteen verification gates"]),
+    :has(table[aria-label="Strict JSON-RPC parse rejection reasons"]),
+    :has(table[aria-label="Principal dependencies"]),
+    :has(table[aria-label="Verification steps and results"]),
+    :has(table[aria-label="Coverage-guided fuzzing results"]),
+    :has(table[aria-label="Live-socket adversarial harness modules"]),
+    :has(table[aria-label="End-to-end smoke run requests and audit chain"]),
+    :has(table[aria-label="Open findings"])
+  ) .table-wrap {
+    break-inside: auto;
+  }
+
+  .manuscript table {
+    font-size: 8.2pt;
+    line-height: 1.33;
   }
 
   .manuscript thead {
+    display: table-header-group;
     background: #e8e7e1 !important;
     color: #111 !important;
   }
 
   .manuscript thead th {
+    padding: 4pt 5pt;
+    font-size: 7pt;
+    line-height: 1.25;
+    letter-spacing: 0.035em;
     color: #111 !important;
+  }
+
+  .manuscript th,
+  .manuscript td {
+    padding: 3.8pt 5pt;
+  }
+
+  .manuscript tbody tr {
+    break-inside: avoid;
   }
 
   .manuscript tbody tr:nth-child(even) {
     background: #f4f3ef !important;
   }
 
+  .manuscript tbody th {
+    font-weight: 600;
+  }
+
+  .manuscript td code,
+  .manuscript th code {
+    padding: 0.03em 0.2em;
+    font-size: 0.78em;
+    overflow-wrap: break-word;
+  }
+
+  .manuscript figure.study-table figcaption {
+    break-before: avoid;
+  }
+
+  .manuscript figcaption {
+    margin-top: 5pt;
+    font-size: 8.2pt;
+    line-height: 1.38;
+  }
+
+  .manuscript figcaption strong {
+    font-size: 7.4pt;
+  }
+
+  .manuscript figcaption code {
+    font-size: 0.85em;
+  }
+
+  .manuscript p.table-note {
+    margin-top: 5pt;
+    font-size: 8pt;
+    line-height: 1.4;
+  }
+
+  /* Table-specific column hygiene: identifiers should never break mid-word. */
+
+  .manuscript table[aria-label="Sixteen verification gates"] td:last-child code {
+    font-size: 0.75em;
+  }
+
+  .manuscript table[aria-label="Strict JSON-RPC parse rejection reasons"] th:nth-child(1) {
+    width: 62%;
+  }
+
+  .manuscript table[aria-label="Strict JSON-RPC parse rejection reasons"] td:last-child code {
+    white-space: nowrap;
+  }
+
+  .manuscript table[aria-label="Coverage-guided fuzzing results"] tbody th,
+  .manuscript table[aria-label="Coverage-guided fuzzing results"] tbody th code,
+  .manuscript table[aria-label="Live-socket adversarial harness modules"] tbody th,
+  .manuscript table[aria-label="Live-socket adversarial harness modules"] tbody th code {
+    white-space: nowrap;
+  }
+
+  .manuscript table[aria-label="Coverage-guided fuzzing results"] tbody th code,
+  .manuscript table[aria-label="Live-socket adversarial harness modules"] tbody th code {
+    font-size: 0.76em;
+  }
+
+  .manuscript table[aria-label="Coverage-guided fuzzing results"] th:nth-child(1) {
+    width: 15%;
+  }
+
+  .manuscript table[aria-label="Coverage-guided fuzzing results"] th:nth-child(2) {
+    width: 12%;
+  }
+
+  .manuscript table[aria-label="Coverage-guided fuzzing results"] th:nth-child(4),
+  .manuscript table[aria-label="Coverage-guided fuzzing results"] th:nth-child(5) {
+    width: 10%;
+  }
+
+  .manuscript table[aria-label="Live-socket adversarial harness modules"] th:nth-child(1) {
+    width: 21%;
+  }
+
+  .manuscript table[aria-label="Live-socket adversarial harness modules"] th:nth-child(2) {
+    width: 8%;
+  }
+
+  .manuscript table[aria-label="Live-socket adversarial harness modules"] th:nth-child(3) {
+    width: 11%;
+  }
+
+  .manuscript table[aria-label="Loopback latency runs"] th:nth-child(1) {
+    width: 8%;
+  }
+
+  .manuscript table[aria-label="Loopback latency runs"] td:not(:first-child) {
+    font-size: 7.7pt;
+    white-space: nowrap;
+  }
+
+  .manuscript table[aria-label="Open findings"] th:nth-child(1) {
+    width: 6%;
+  }
+
+  .manuscript table[aria-label="Open findings"] th:nth-child(2) {
+    width: 9%;
+  }
+
+  .manuscript table[aria-label="Open findings"] th:nth-child(3) {
+    width: 47%;
+  }
+
+  .manuscript table[aria-label="Open findings"] tbody th,
+  .manuscript table[aria-label="Open findings"] td:nth-child(2) {
+    white-space: nowrap;
+  }
+
+  .manuscript table[aria-label="Artifact manifest"] th:nth-child(1) {
+    width: 19%;
+  }
+
+  /* Figures and interactive labs, printed as compact static readouts. */
+
+  .arch-figure {
+    padding: 8pt;
+    border-radius: 7px;
+  }
+
+  .paper .lab-figure {
+    margin: 12pt 0;
+    break-inside: avoid;
+  }
+
+  .paper .lab-figure figcaption {
+    display: block;
+    margin-top: 5pt;
+  }
+
+  .paper .lab {
+    display: block !important;
+    border: 1px solid #c9c8c2;
+    border-radius: 6px;
+    background: #fff !important;
+    box-shadow: none;
+    overflow: hidden;
+  }
+
+  .paper .lab-head {
+    padding: 6pt 9pt;
+    background: #f1f0eb !important;
+    border-bottom: 1px solid #d5d4cc;
+  }
+
+  .paper .lab-head strong {
+    font-size: 8.6pt;
+    color: #111 !important;
+  }
+
+  .paper .lab .pill {
+    padding: 2pt 6pt;
+    font-size: 7pt;
+  }
+
+  .paper .lab .preset-row,
+  .paper .lab .field-grid,
+  .paper .lab .control-row,
+  .paper .lab .jump-row,
+  .paper .lab .range-field,
+  .paper .lab .hex-view {
+    display: none !important;
+  }
+
+  .paper .lab .lab-body {
+    padding: 8pt 10pt;
+  }
+
+  .paper .lab .lab-grid,
+  .paper .lab .replay-layout {
+    display: block;
+  }
+
+  .paper .lab .env-output {
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+  }
+
+  .paper .lab .env-output .out-row {
+    padding: 3pt 0;
+    font-size: 8pt;
+    line-height: 1.38;
+  }
+
+  .paper .lab .replay-readout {
+    gap: 4px;
+    margin-top: 0;
+  }
+
+  .paper .lab .replay-kv {
+    padding: 4pt 7pt;
+    border-radius: 5px;
+    font-size: 8pt;
+    line-height: 1.35;
+  }
+
+  .paper .lab .timeline {
+    margin-top: 6pt;
+    padding: 6pt 8pt;
+    border-radius: 6px;
+  }
+
+  .paper .lab .timeline-track {
+    height: 26px;
+    margin: 16px 4px 7px;
+  }
+
+  .paper .lab .timeline-labels,
+  .paper .lab .legend {
+    font-size: 7.2pt;
+    line-height: 1.35;
+  }
+
+  .paper .lab .legend {
+    gap: 3px 12px;
+    margin-top: 5px;
+  }
+
+  .paper .lab .replay-formula {
+    margin-top: 5pt;
+    padding: 5pt 7pt;
+    border-radius: 5px;
+    font-size: 8pt;
+    line-height: 1.45;
+  }
+
+  .paper .lab .replay-detail {
+    margin-top: 4pt;
+    font-size: 7.8pt;
+    line-height: 1.4;
+  }
+
+  .paper .lab .replay-verdict {
+    margin-top: 5pt;
+    padding: 6pt 8pt;
+    font-size: 8.6pt;
+    line-height: 1.4;
+  }
+
+  .paper .lab .audit-lines {
+    gap: 4px;
+  }
+
+  .paper .lab .audit-line {
+    grid-template-columns: 24px minmax(0, 1fr);
+    gap: 6px;
+    padding: 4.5pt 7pt;
+    font-size: 8pt;
+    line-height: 1.4;
+  }
+
+  .paper .lab .audit-line .line-hash {
+    margin-top: 1px;
+  }
+
+  .paper .lab .audit-status {
+    margin-top: 6pt;
+    padding: 6pt 8pt;
+    font-size: 8pt;
+    line-height: 1.4;
+  }
+
+  .paper .lab .anchor-box {
+    margin-top: 6pt;
+    padding: 5pt 7pt;
+    font-size: 7.8pt;
+    line-height: 1.45;
+  }
+
+  .paper .lab .audit-status,
+  .paper .lab .audit-line.bad,
+  .paper .lab .timeline-fresh,
+  .paper .lab .timeline-retain,
+  .paper .lab .replay-verdict,
+  .paper .lab .pill {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  /* Performance charts */
+
+  .manuscript .perf-grid {
+    gap: 8pt;
+    margin: 10pt 0;
+  }
+
+  .manuscript .perf-card {
+    padding: 8pt 9pt 9pt;
+    border-radius: 0 0 6px 6px;
+  }
+
+  .manuscript .perf-card h5 {
+    font-size: 9pt;
+  }
+
+  .manuscript .perf-card p {
+    margin-bottom: 6pt;
+    font-size: 7.4pt;
+    line-height: 1.4;
+  }
+
+  .manuscript .bar-row {
+    grid-template-columns: 112px minmax(0, 1fr) 54px;
+    gap: 6px;
+    margin-top: 4pt;
+    font-size: 7.6pt;
+  }
+
+  .manuscript .bar-track {
+    height: 6px;
+  }
+
+  .manuscript p.perf-table-note {
+    margin-top: 5pt;
+    font-size: 7.2pt;
+    line-height: 1.4;
+  }
+
+  /* Security record stat cards */
+
+  .manuscript .stat-cards {
+    gap: 7pt;
+    margin: 10pt 0;
+  }
+
+  .manuscript .stat-card {
+    padding: 8pt 9pt 9pt;
+    border-radius: 0 0 6px 6px;
+  }
+
+  .manuscript .stat-card strong {
+    font-size: 22pt;
+  }
+
+  .manuscript .stat-card span {
+    margin-top: 4pt;
+    font-size: 7.6pt;
+  }
+
+  .manuscript .stat-card small {
+    margin-top: 2pt;
+    font-size: 7.4pt;
+    line-height: 1.35;
+  }
+
+  /* Code listings wrap rather than clip; no on-screen scrollbars in print. */
+
   .manuscript .code-block {
+    margin: 8pt 0;
+    padding: 9pt 10pt;
+    border-radius: 5px;
     background: #f3f2ee !important;
     color: #111 !important;
     border: 1px solid #c9c8c2;
+    font-size: 7.6pt;
+    line-height: 1.48;
+    white-space: pre-wrap;
+    overflow: visible !important;
+    overflow-wrap: break-word;
   }
 
   .manuscript .code-block .c {
@@ -1007,6 +1543,10 @@ body.paper-body {
   .abstract code {
     background: #f1f0eb !important;
     color: #111 !important;
+  }
+
+  .manuscript pre code {
+    background: none !important;
   }
 
   .abstract,
@@ -1032,81 +1572,36 @@ body.paper-body {
     color: #eef3f5 !important;
   }
 
-  .lab-figure figcaption {
-    display: block;
-    margin-top: 6pt;
+  .callout.verified {
+    background: var(--green-soft) !important;
   }
 
-  /* Interactive labs print as static, read-only summaries beside their captions. */
-  .paper .lab-figure {
-    break-inside: avoid;
-    margin: 15pt 0;
-  }
+  /* References: two-digit labels need room before the text. */
 
-  .paper .lab {
-    display: block !important;
-    border: 1px solid #c9c8c2;
-    border-radius: 8px;
-    background: #fff !important;
-    box-shadow: none;
-    overflow: hidden;
-  }
-
-  .paper .lab-head {
-    background: #f1f0eb !important;
-    border-bottom: 1px solid #d5d4cc;
-  }
-
-  .paper .lab-head strong {
-    color: #111 !important;
-  }
-
-  .paper .lab .preset-row,
-  .paper .lab .field-grid,
-  .paper .lab .control-row,
-  .paper .lab .jump-row,
-  .paper .lab .range-field,
-  .paper .lab .hex-view {
-    display: none !important;
-  }
-
-  .paper .lab .lab-body {
-    padding: 10px 12px;
-  }
-
-  .paper .lab .lab-grid,
-  .paper .lab .replay-layout {
-    display: block;
-  }
-
-  .paper .lab .env-output {
+  .manuscript .references {
     margin: 0;
-    padding: 0;
-    border: 0;
-    background: transparent;
-  }
-
-  .paper .lab .replay-readout {
-    margin-top: 0;
-  }
-
-  .paper .lab .timeline {
-    margin-top: 8px;
-  }
-
-  .paper .lab .audit-status,
-  .paper .lab .audit-line.bad,
-  .paper .lab .timeline-fresh,
-  .paper .lab .timeline-retain,
-  .paper .lab .replay-verdict,
-  .paper .lab .pill {
-    -webkit-print-color-adjust: exact;
-    print-color-adjust: exact;
+    padding-left: 2.75em;
   }
 
   .manuscript .references li {
-    font-size: 9.4pt;
-    line-height: 1.45;
+    margin: 0.38em 0;
+    padding-left: 0;
+    font-size: 8.7pt;
+    line-height: 1.38;
+    break-inside: avoid;
+  }
+
+  .manuscript .references li::before {
+    left: -2.55em;
+    font-size: 7.8pt;
+    line-height: 1.55;
+  }
+
+  /* Links print as plain ink; the PDF keeps the clickable annotations. */
+
+  .manuscript a {
+    color: #111 !important;
+    text-decoration: none !important;
   }
 
   .reveal-ready [data-reveal],
